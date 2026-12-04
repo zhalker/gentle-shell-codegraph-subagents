@@ -499,6 +499,101 @@ test("S1: an init never goes through the sync coordinator", async () => {
 	assert.deepEqual(calls.map((call) => call.args), [["init", "-y"]]);
 });
 
+// --- The stale-engine warning (S1/S7): a sync turns into a coordinated rebuild, not a second sync. ---
+
+test("S7: a stale-engine warning turns a startup sync into a full rebuild instead of a sync", async () => {
+	const calls: Calls = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		staleEngine: async () => true,
+		run: fakeRun(calls),
+	});
+	assert.deepEqual(calls, [{ args: ["index", "-q"], cwd: CWD }]);
+	assert.deepEqual(result, { action: "reindex", ok: true });
+});
+
+test("S7: a startup sync whose engine is current stays a plain sync (unchanged)", async () => {
+	const calls: Calls = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		staleEngine: async () => false,
+		run: fakeRun(calls),
+	});
+	assert.deepEqual(calls, [{ args: ["sync", "-q"], cwd: CWD }]);
+	assert.deepEqual(result, { action: "sync", ok: true });
+});
+
+test("S7: the rebuild-on-warning behavior is on by default and can be turned off", async () => {
+	const calls: Calls = [];
+	await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		rebuildOnOutdatedEngine: false,
+		staleEngine: async () => true,
+		run: fakeRun(calls),
+	});
+	assert.deepEqual(calls.map((call) => call.args), [["sync", "-q"]], "disabled: the stale warning leaves the sync as it is");
+});
+
+test("S7: a throwing stale-engine probe is treated as not stale and never fails the sync", async () => {
+	const calls: Calls = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		staleEngine: async () => { throw new Error("boom"); },
+		run: fakeRun(calls),
+	});
+	assert.deepEqual(calls.map((call) => call.args), [["sync", "-q"]]);
+	assert.deepEqual(result, { action: "sync", ok: true });
+});
+
+test("S7: no stale-engine probe at all leaves the sync unchanged", async () => {
+	const calls: Calls = [];
+	const result = await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), run: fakeRun(calls) });
+	assert.deepEqual(calls.map((call) => call.args), [["sync", "-q"]]);
+	assert.deepEqual(result, { action: "sync", ok: true });
+});
+
+test("S7: a stale-engine rebuild announces `reindex` before the command, like the version-marker rebuild", async () => {
+	const log: string[] = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		onStart: (action) => log.push(`start:${action}`),
+		staleEngine: async () => true,
+		run: async (args) => { log.push(`run:${args[0]}`); return true; },
+	});
+	assert.deepEqual(log, ["start:reindex", "run:index"]);
+	assert.deepEqual(result, { action: "reindex", ok: true });
+});
+
+test("S7: a stale-engine rebuild takes the init lock, runs `codegraph index` and releases it", async () => {
+	const log: string[] = [];
+	const lock = {
+		acquire: (_project: string, options?: { kind?: string }) => {
+			log.push(`acquire:${options?.kind ?? "init"}`);
+			return { status: "acquired" as const, adopt: (pid: number) => log.push(`adopt:${pid}`), release: () => log.push("release") };
+		},
+		isHeld: () => { log.push("lock:isHeld"); return false; },
+	};
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), lock,
+		staleEngine: async () => true,
+		run: async (args) => { log.push(`run:${args.join(" ")}`); return true; },
+	});
+	assert.deepEqual(log, ["lock:isHeld", "acquire:init", "run:index -q", "release"]);
+	assert.deepEqual(result, { action: "reindex", ok: true });
+});
+
+test("S7: an init holding the index is joined, not rebuilt over, even when the index is stale", async () => {
+	const log: string[] = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"),
+		lock: fakeLock(log, true),
+		staleEngine: async () => true,
+		run: fakeRun([]),
+	});
+	assert.deepEqual(log, ["lock:isHeld"], "an init holding the lock is joined before the stale probe");
+	assert.deepEqual(result, { action: "sync", ok: true, joined: true });
+});
+
 // --- Real CodeGraph CLI: the promises, observed on disk and through the CLI. ---
 
 const hasCommand = (command: string) => spawnSync(command, ["--version"], { shell: true, stdio: "ignore" }).status === 0;

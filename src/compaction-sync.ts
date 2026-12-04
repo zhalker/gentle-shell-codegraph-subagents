@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	CHILD_ENV,
+	indexNeedsRebuild,
 	planIndexAction,
+	runRebuildAttempt,
 	runSyncAttempt,
 	type SyncAttemptResult,
 	type SyncCoordinator,
@@ -332,6 +334,8 @@ export const realSyncLock: SyncCoordinator = compactionSyncLock();
 
 export type CompactionSyncOutcome =
 	| "synced"
+	/** A stale-engine warning turned the request into a full rebuild, and it succeeded. */
+	| "rebuilt"
 	| "failed"
 	/** Another session's run, which started after this request, completed. */
 	| "coalesced"
@@ -353,6 +357,13 @@ export interface CompactionSyncInput {
 	run(args: string[], cwd: string, timeoutMs: number): Promise<boolean>;
 	/** Where the diagnostic result goes: a compaction sync never notifies the session. */
 	log(entry: { cwd: string; outcome: CompactionSyncOutcome; ms: number }): void;
+	/** Whether CodeGraph's stale-engine warning turns the request into a full rebuild; enabled unless set to false. */
+	rebuildOnOutdatedEngine?: boolean;
+	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
+	staleEngine?(cwd: string): Promise<boolean>;
+	/** The engine used for a successful rebuild, and its marker writer. */
+	engineVersion?(): Promise<string | undefined>;
+	writeIndexVersion?(version: string): void;
 }
 
 /**
@@ -380,8 +391,19 @@ export async function compactionSync(input: CompactionSyncInput): Promise<{ outc
 async function decide(input: CompactionSyncInput): Promise<CompactionSyncOutcome> {
 	if (input.env[CHILD_ENV] === "1") return "skipped-child";
 	if (planIndexAction(input.cwd, input.exists) !== "sync") return "skipped-no-index";
-	const outcome = await input.sync.request(input.cwd, (onSpawn) => runSyncAttempt(input, onSpawn));
-	if (outcome.status === "ran") return outcome.ok ? "synced" : "failed";
+	// The stale-engine warning turns the request into a full rebuild, coordinated exactly like a sync: the
+	// rebuild takes the package's index lock (as an init, since it rewrites the whole index), so a sync and a
+	// rebuild of one project never run at the same time, and a request that arrives during either is served after.
+	const rebuild = await indexNeedsRebuild(input);
+	const attempt = rebuild
+		? (onSpawn: SyncSpawn) => runRebuildAttempt(input, onSpawn, undefined, async () => {
+			const version = await input.engineVersion?.();
+			if (version !== undefined) input.writeIndexVersion?.(version);
+		})
+		: (onSpawn: SyncSpawn) => runSyncAttempt(input, onSpawn);
+	const success = rebuild ? "rebuilt" : "synced";
+	const outcome = await input.sync.request(input.cwd, attempt);
+	if (outcome.status === "ran") return outcome.ok ? success : "failed";
 	if (outcome.status === "coalesced") return "coalesced";
 	if (outcome.status === "queued") return "queued";
 	return "skipped-coordination-unavailable";
