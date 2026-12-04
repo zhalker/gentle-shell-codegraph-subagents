@@ -1,0 +1,354 @@
+// Runtime configuration wiring: reading the real global/local/policy files, gating automatic
+// startup/compaction/prefetch work, persisting the local enable/disable preference, and the status
+// report. Every file lives in a session temp directory: no user-global file is ever written or read.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	gateAutomaticOperation,
+	persistLocalPreference,
+	runtimeConfig,
+	statusLines,
+} from "../src/config-runtime.ts";
+import {
+	GLOBAL_CONFIG_FILENAME,
+	LOCAL_CONFIG_FILENAME,
+	POLICY_CONFIG_FILENAME,
+	type ResolvedConfig,
+} from "../src/config.ts";
+import { seedSessionWorktrees, type SessionSeedResult } from "../src/session-seed.ts";
+
+const temp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
+
+/** A temp config home plus the paths of the three files it would hold. */
+function configHome() {
+	return {
+		dir: temp("pcs-rt-home-"),
+		globalPath(): string {
+			return join(this.dir, GLOBAL_CONFIG_FILENAME);
+		},
+		policyPath(): string {
+			return join(this.dir, POLICY_CONFIG_FILENAME);
+		},
+	};
+}
+
+function localPath(project: string): string {
+	return join(project, ".pi", LOCAL_CONFIG_FILENAME);
+}
+
+function write(path: string, value: unknown): void {
+	mkdirSync(join(path, ".."), { recursive: true });
+	writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
+}
+
+/** A resolved config with the defaults, so callers state only what differs. */
+function resolved(over: Partial<ResolvedConfig> = {}): ResolvedConfig {
+	return {
+		enabled: true,
+		excludedProjects: [],
+		initialization: { askBeforeFirstIndex: false, timeoutMinutes: 10 },
+		sync: { rebuildOnOutdatedEngineWarning: true },
+		errors: [],
+		...over,
+	};
+}
+
+test("runtimeConfig with no files resolves the defaults for any project", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	const config = runtimeConfig(project, home.dir);
+	assert.equal(config.enabled, true);
+	assert.equal(config.disabledBy, undefined);
+	assert.deepEqual(config.errors, []);
+});
+
+test("runtimeConfig reads a global disable and reports disabledBy", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.globalPath(), { codegraph: { enabled: false } });
+	const config = runtimeConfig(project, home.dir);
+	assert.equal(config.enabled, false);
+	assert.equal(config.disabledBy, "global");
+});
+
+test("runtimeConfig lets the local file override a global disable", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.globalPath(), { codegraph: { enabled: false } });
+	write(localPath(project), { enabled: true });
+	const config = runtimeConfig(project, home.dir);
+	assert.equal(config.enabled, true);
+	assert.equal(config.disabledBy, undefined);
+});
+
+test("runtimeConfig lets the managed policy override a local enable", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.policyPath(), { codegraph: { enabled: false } });
+	write(localPath(project), { enabled: true });
+	const config = runtimeConfig(project, home.dir);
+	assert.equal(config.enabled, false);
+	assert.equal(config.disabledBy, "policy");
+});
+
+test("gateAutomaticOperation withholds a disabled project", () => {
+	assert.deepEqual(gateAutomaticOperation(resolved({ enabled: false, disabledBy: "global" }), true), {
+		allowed: false,
+		reason: "disabled",
+	});
+});
+
+test("gateAutomaticOperation withholds a first index when consent is asked and there is no index", () => {
+	const asking = resolved({ enabled: true, initialization: { askBeforeFirstIndex: true, timeoutMinutes: 10 } });
+	assert.deepEqual(gateAutomaticOperation(asking, false), { allowed: false, reason: "needs-consent" });
+});
+
+test("gateAutomaticOperation allows a sync of an existing index even when consent is asked", () => {
+	const asking = resolved({ enabled: true, initialization: { askBeforeFirstIndex: true, timeoutMinutes: 10 } });
+	assert.deepEqual(gateAutomaticOperation(asking, true), { allowed: true });
+});
+
+test("gateAutomaticOperation allows an enabled project with no consent requirement", () => {
+	assert.deepEqual(gateAutomaticOperation(resolved(), false), { allowed: true });
+});
+
+test("persistLocalPreference enable writes the local file without touching other keys", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(localPath(project), { excludedProjects: ["/x"], initialization: { askBeforeFirstIndex: true } });
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "written");
+	const stored = JSON.parse(readFileSync(localPath(project), "utf8"));
+	assert.equal(stored.enabled, true);
+	assert.deepEqual(stored.excludedProjects, ["/x"]);
+	assert.deepEqual(stored.initialization, { askBeforeFirstIndex: true });
+	assert.equal((result as { policyWins: boolean }).policyWins, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, true);
+});
+
+test("persistLocalPreference disable writes enabled:false", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	const result = persistLocalPreference(project, home.dir, false);
+	assert.equal(result.status, "written");
+	const stored = JSON.parse(readFileSync(localPath(project), "utf8"));
+	assert.equal(stored.enabled, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, "local");
+});
+
+test("persistLocalPreference keeps a nested codegraph.* local shape", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(localPath(project), { codegraph: { enabled: false, excludedProjects: ["/x"] } });
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "written");
+	const stored = JSON.parse(readFileSync(localPath(project), "utf8"));
+	assert.equal(stored.codegraph.enabled, true);
+	assert.deepEqual(stored.codegraph.excludedProjects, ["/x"]);
+	assert.equal(stored.enabled, undefined);
+});
+
+test("persistLocalPreference never deletes an existing index", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	mkdirSync(join(project, ".codegraph"), { recursive: true });
+	writeFileSync(join(project, ".codegraph", "codegraph.db"), "index bytes");
+	const result = persistLocalPreference(project, home.dir, false);
+	assert.equal(result.status, "written");
+	assert.ok(existsSync(join(project, ".codegraph", "codegraph.db")), "the index must survive a disable");
+});
+
+test("persistLocalPreference enable overrides a global exclusion", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.globalPath(), { codegraph: { excludedProjects: [project] } });
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "written");
+	assert.equal((result as { policyWins: boolean }).policyWins, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, true);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, undefined);
+});
+
+test("persistLocalPreference enable reports when a managed policy still wins", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.policyPath(), { codegraph: { enabled: false } });
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "written");
+	assert.equal((result as { policyWins: boolean }).policyWins, true);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, "policy");
+	// The local preference is still recorded, but the policy keeps the project disabled.
+	assert.equal(JSON.parse(readFileSync(localPath(project), "utf8")).enabled, true);
+});
+
+test("persistLocalPreference disable is never overridden by a managed policy", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(home.policyPath(), { codegraph: { enabled: false } });
+	const result = persistLocalPreference(project, home.dir, false);
+	assert.equal(result.status, "written");
+	// A disable is never "overridden": the project stays disabled, and the policy is the stronger reason.
+	assert.equal((result as { policyWins: boolean }).policyWins, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, false);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, "policy");
+});
+
+test("persistLocalPreference refuses to clobber a malformed local file", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	mkdirSync(join(project, ".pi"), { recursive: true });
+	writeFileSync(localPath(project), "{ nope");
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "error");
+	assert.ok((result as { error: string }).error.length > 0);
+	assert.equal(readFileSync(localPath(project), "utf8"), "{ nope", "the malformed file stays untouched");
+});
+
+test("persistLocalPreference refuses a local file that is not a JSON object", () => {
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	write(localPath(project), [true]);
+	const result = persistLocalPreference(project, home.dir, false);
+	assert.equal(result.status, "error");
+});
+
+test("statusLines reports the resolved state in English", () => {
+	const enabled = statusLines(resolved());
+	assert.deepEqual(enabled, [
+		"CodeGraph indexing: enabled",
+		"Excluded projects: 0",
+		"Ask before first index: no",
+		"Initialization timeout: 10 minutes",
+		"Rebuild on outdated engine warning: yes",
+	]);
+
+	const disabled = statusLines(resolved({ enabled: false, disabledBy: "policy" }));
+	assert.equal(disabled[0], "CodeGraph indexing: disabled (policy)");
+
+	const withErrors = statusLines(resolved({ errors: ["global: invalid JSON in g.json"] }));
+	assert.deepEqual(withErrors.slice(-1), ["warning: global: invalid JSON in g.json"]);
+});
+
+// --- Worktree seeding with the production policy provider (S4, S8, S10) ---
+// extensions/index.ts hands seedSessionWorktrees `worktreePolicy: projectConfig`, i.e. `runtimeConfig(root,
+// configHome)` per root. These run that exact provider shape over real files in a temp config home and a real
+// git repo with linked worktrees, so each root reads its own local file. No sync runs (copy-only seeding).
+
+const slash = (path: string): string => path.replaceAll("\\", "/");
+
+/** A temp config home removed after the test. */
+function tempConfigHome(t: { after(fn: () => void): void }) {
+	const home = configHome();
+	t.after(() => rmSync(home.dir, { recursive: true, force: true }));
+	return home;
+}
+
+function git(cwd: string, args: string[]): void {
+	const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+	if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+}
+
+/** A repo with a main-checkout index and `count` unindexed linked worktrees, removed after the test. */
+function indexedRepoWithWorktrees(count: number, t: { after(fn: () => void): void }): { repo: string; worktrees: string[] } {
+	const base = temp("pcs-rt-wt-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const repo = join(base, "repo");
+	mkdirSync(repo);
+	git(repo, ["init", "-q"]);
+	writeFileSync(join(repo, "file.txt"), "x\n");
+	git(repo, ["add", "file.txt"]);
+	git(repo, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const worktrees: string[] = [];
+	for (let i = 0; i < count; i++) {
+		const wt = join(base, `wt${i}`);
+		git(repo, ["worktree", "add", "-q", wt, "-b", `branch${i}`]);
+		worktrees.push(wt);
+	}
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "main index");
+	return { repo, worktrees };
+}
+
+/** Seeds with the production provider shape: the real config files of each root under one config home. */
+function seedWithRuntimePolicy(repo: string, homeDir: string): Promise<SessionSeedResult> {
+	return seedSessionWorktrees({
+		cwd: repo,
+		exists: existsSync,
+		sourceBusy: () => false,
+		copy: (from, to) => { try { copyFileSync(from, to); return true; } catch { return false; } },
+		worktreePolicy: (root) => runtimeConfig(root, homeDir),
+	});
+}
+
+const seededDb = (wt: string): string => join(wt, ".codegraph", "codegraph.db");
+const withheld = (wt: string, reason: string) => ({ worktree: slash(wt), reason: `the index policy withholds automatic seeding: ${reason}` });
+
+test("the runtime worktree policy with no config files seeds every worktree as before (S3 defaults)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(2, t);
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, worktrees.map(seededDb));
+	assert.deepEqual(result.skipped, []);
+	for (const wt of worktrees) assert.equal(readFileSync(seededDb(wt), "utf8"), "main index");
+});
+
+test("a local disable in the main project withholds every worktree, even one whose own local file enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(2, t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktrees[1]!), { enabled: true });
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, worktrees.map((wt) => withheld(wt, "parent-disabled")));
+	for (const wt of worktrees) assert.equal(existsSync(join(wt, ".codegraph")), false, "no index directory is created");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted by a disable");
+});
+
+test("a global exclusion of the main project withholds every worktree (S10 parent inheritance)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { excludedProjects: [repo] } });
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [withheld(worktrees[0]!, "parent-disabled")]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a worktree's own local disable withholds only that worktree under an enabled parent (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(2, t);
+	write(localPath(worktrees[0]!), { enabled: false });
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, [seededDb(worktrees[1]!)]);
+	assert.deepEqual(result.skipped, [withheld(worktrees[0]!, "worktree-disabled")]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a global askBeforeFirstIndex withholds the background worktree seed: no UI is never consent (S8, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { initialization: { askBeforeFirstIndex: true } } });
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [withheld(worktrees[0]!, "needs-consent")]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a malformed managed policy fails closed for every worktree, whatever their local files say (S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	mkdirSync(home.dir, { recursive: true });
+	writeFileSync(home.policyPath(), "{ not json");
+	write(localPath(repo), { enabled: true });
+	write(localPath(worktrees[0]!), { enabled: true });
+	const result = await seedWithRuntimePolicy(repo, home.dir);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [withheld(worktrees[0]!, "parent-disabled")]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
