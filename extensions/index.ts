@@ -77,14 +77,14 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 			if (!gate.allowed) {
 				if (gate.reason === "disabled") {
 					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
-				} else {
-					// A first index requires explicit consent; without a UI there is no way to ask, so nothing starts.
-					const consented = await requestFirstIndexConsent(ctx);
-					if (!consented) {
-						say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
-					}
+					return;
 				}
-				return;
+				// A first index requires explicit consent; without a UI there is no way to ask, so nothing starts.
+				const consented = await requestFirstIndexConsent(ctx);
+				if (!consented) {
+					say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
+					return;
+				}
 			}
 			rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
 		} catch {
