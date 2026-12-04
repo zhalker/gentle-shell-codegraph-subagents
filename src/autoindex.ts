@@ -7,6 +7,7 @@ import { killTree } from "./prefetch.ts";
 import { projectArgument } from "./daemonclient.ts";
 import { codegraphSpawn } from "./paths.ts";
 import { seedWorktreeIndex, worktreeIndexAction, worktreeOf } from "./seed.ts";
+import { worktreeAutomaticOperation, type ResolvedConfig } from "./config.ts";
 
 export { codegraphWritingIndex } from "./initlock.ts";
 
@@ -223,6 +224,13 @@ export interface AutoIndexInput {
 	initTimeoutMs?: number;
 	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
 	staleEngine?(cwd: string): Promise<boolean>;
+	/**
+	 * Resolves the effective CodeGraph config of one project root. Consulted only by a subagent child about to seed
+	 * or initialise its own linked worktree: the work runs only when `worktreeAutomaticOperation(main checkout,
+	 * worktree)` allows it, and a provider that throws withholds it (fails closed). A child sharing its parent's
+	 * project and a parent session never consult it. Absent means no policy gate (the unit tests).
+	 */
+	worktreePolicy?(projectRoot: string): ResolvedConfig;
 }
 
 /**
@@ -245,7 +253,7 @@ function initTimeout(input: Pick<AutoIndexInput, "initTimeoutMs">): number {
 }
 
 /** Subagent children of one parent share the parent's project: a /reload is not a new session. */
-function skipsSession(input: Pick<AutoIndexInput, "env" | "reason">): boolean {
+function skipsSession(input: Pick<AutoIndexInput, "cwd" | "env" | "exists" | "reason" | "worktreePolicy">): boolean {
 	return input.env[CHILD_ENV] === "1" && !childWorktreeNeedsIndex(input) || input.reason === "reload";
 }
 
@@ -254,14 +262,31 @@ function skipsSession(input: Pick<AutoIndexInput, "env" | "reason">): boolean {
  * orchestrator hands out `workspace_root`). There it does the same background work a fresh session would:
  * seed its own index from the main checkout's, or initialise one. Everywhere else a child keeps skipping:
  * it shares the parent's cwd, and the parent already did the work — a child never starts an index for the
- * parent's own project.
+ * parent's own project. The index policy (S10) of the main checkout and of the worktree root decides last,
+ * exactly like the parent's background seeding of sibling worktrees.
  */
-function childWorktreeNeedsIndex(input: Pick<AutoIndexInput, "cwd" | "env" | "exists">): boolean {
+function childWorktreeNeedsIndex(input: Pick<AutoIndexInput, "cwd" | "env" | "exists" | "worktreePolicy">): boolean {
 	if (input.env[CHILD_ENV] !== "1") return false;
-	if (!worktreeOf(input.cwd).worktree) return false;
+	const found = worktreeOf(input.cwd);
+	if (!found.worktree) return false;
 	if (input.exists(join(input.cwd, ".codegraph"))) return false;
 	const action = worktreeIndexAction(input.cwd, input.exists).action;
-	return action === "seed" || action === "init";
+	if (action !== "seed" && action !== "init") return false;
+	return childWorktreePolicyAllows(input, found.commonRoot);
+}
+
+/**
+ * Whether the index policy lets a child seed or initialise its own worktree: a disabled main project, a disabled
+ * worktree, or a worktree that asks before its first index (a child has no UI, and being unable to ask is never
+ * consent) withholds it, and so does a policy that cannot be resolved (fail closed). No provider means no gate.
+ */
+function childWorktreePolicyAllows(input: Pick<AutoIndexInput, "cwd" | "worktreePolicy">, commonRoot: string): boolean {
+	if (input.worktreePolicy === undefined) return true;
+	try {
+		return worktreeAutomaticOperation(input.worktreePolicy(commonRoot), input.worktreePolicy(input.cwd)).allowed;
+	} catch {
+		return false;
+	}
 }
 
 export interface AutoIndexResult {
