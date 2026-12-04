@@ -394,16 +394,23 @@ async function decide(input: CompactionSyncInput): Promise<CompactionSyncOutcome
 	// The stale-engine warning turns the request into a full rebuild, coordinated exactly like a sync: the
 	// rebuild takes the package's index lock (as an init, since it rewrites the whole index), so a sync and a
 	// rebuild of one project never run at the same time, and a request that arrives during either is served after.
-	const rebuild = await indexNeedsRebuild(input);
-	const attempt = rebuild
-		? (onSpawn: SyncSpawn) => runRebuildAttempt(input, onSpawn, undefined, async () => {
-			const version = await input.engineVersion?.();
-			if (version !== undefined) input.writeIndexVersion?.(version);
-		})
-		: (onSpawn: SyncSpawn) => runSyncAttempt(input, onSpawn);
-	const success = rebuild ? "rebuilt" : "synced";
+	// The staleness is re-evaluated at the moment of every actual attempt: the initial probe's answer must not
+	// leak into a coalescing run started for an older, possibly plain, request, and after a rebuild succeeds a
+	// follow-up burst runs an ordinary sync unless the index went stale again (CodeRabbit PR #15, finding 4).
+	let latest: SyncAttemptResult | undefined;
+	let rebuildNow = false;
+	const attempt = async (onSpawn: SyncSpawn): Promise<SyncAttemptResult> => {
+		rebuildNow = await indexNeedsRebuild(input);
+		latest = rebuildNow
+			? await runRebuildAttempt(input, onSpawn, undefined, async () => {
+				const version = await input.engineVersion?.();
+				if (version !== undefined) input.writeIndexVersion?.(version);
+			})
+			: await runSyncAttempt(input, onSpawn);
+		return latest;
+	};
 	const outcome = await input.sync.request(input.cwd, attempt);
-	if (outcome.status === "ran") return outcome.ok ? success : "failed";
+	if (outcome.status === "ran") return outcome.ok ? (rebuildNow ? "rebuilt" : "synced") : "failed";
 	if (outcome.status === "coalesced") return "coalesced";
 	if (outcome.status === "queued") return "queued";
 	return "skipped-coordination-unavailable";

@@ -272,6 +272,42 @@ test("S7: a compaction whose engine is current stays a plain sync", async () => 
 	assert.deepEqual(result, { outcome: "synced" });
 });
 
+test("S7: a stale-engine probe failure never changes a plain sync run; staleness is rechecked per attempt", async () => {
+	const calls: string[][] = [];
+	let probes = 0;
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+		staleEngine: async () => { probes++; return false; },
+		run: async (args) => { calls.push(args); return true; },
+	});
+	assert.deepEqual(calls, [["sync", "-q"]]);
+	assert.equal(probes, 1);
+	assert.deepEqual(result, { outcome: "synced" });
+});
+
+test("S7: a burst-served follow-up rechecks staleness: rebuilt then plain sync per attempt", async () => {
+	const calls: string[][] = [];
+	let stale = true;
+	const entries: string[] = [];
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), log: (e) => entries.push(e.outcome),
+		staleEngine: async () => stale,
+		run: async (args) => { calls.push(args); if (args[0] === "index") stale = false; return true; },
+		sync: {
+			request: async (project, attempt) => {
+				const first = await attempt(() => {});
+				assert.deepEqual(first, { ran: true, ok: true });
+				const second = await attempt(() => {});
+				assert.deepEqual(second, { ran: true, ok: true });
+				return { status: "ran", ok: true };
+			},
+		},
+	});
+	assert.deepEqual(calls, [["index", "-q"], ["sync", "-q"]]);
+	assert.deepEqual(result, { outcome: "synced" }, "the last attempt was the plain sync, and that is what the caller is told");
+	assert.deepEqual(entries, ["synced"]);
+});
+
 test("S7: the rebuild-on-warning behavior is on by default and can be turned off for compaction", async () => {
 	const calls: string[][] = [];
 	const result = await compactionSync({
