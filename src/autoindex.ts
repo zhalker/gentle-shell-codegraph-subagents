@@ -106,6 +106,48 @@ export function codegraphEngineVersion(): Promise<string | undefined> {
 	});
 }
 
+/** How long `codegraph status --json` may take before the stale-engine answer counts as unknown. */
+const STATUS_TIMEOUT_MS = 30_000;
+
+/**
+ * Whether CodeGraph would warn that this project's index was built by an older engine, in which case a `sync`
+ * only re-reads changed files and a full `codegraph index` is needed. The warning is
+ * `This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index"
+ * for a full rebuild.`, and it is printed only by a non-quiet `codegraph sync`: the package's sync runs `-q`, which
+ * suppresses it. `codegraph status --json` reports the same condition (its `index.reindexRecommended` is exactly
+ * CodeGraph's `isIndexStale()`) without the interactive UI, so the warning is captured even in quiet mode.
+ * Read-only and never rejects: any failure is reported as not stale, so the normal sync proceeds.
+ */
+export function codegraphIndexStale(cwd: string): Promise<boolean> {
+	return new Promise((resolve) => {
+		let output = "";
+		let child;
+		try {
+			const run = codegraphSpawn(["status", "--json"], projectArgument(cwd));
+			const env = { ...process.env, ...run.env };
+			child = run.shell
+				? spawn(run.command, { cwd: run.cwd, env, shell: true, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] })
+				: spawn(run.command, run.args, { cwd: run.cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+		} catch {
+			resolve(false);
+			return;
+		}
+		const timer = setTimeout(() => { killTree(child.pid, child); resolve(false); }, STATUS_TIMEOUT_MS);
+		child.stdout?.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
+		child.on("error", () => { clearTimeout(timer); resolve(false); });
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			if (code !== 0) { resolve(false); return; }
+			try {
+				const parsed = JSON.parse(output) as { index?: { reindexRecommended?: unknown } };
+				resolve(parsed.index?.reindexRecommended === true);
+			} catch {
+				resolve(false);
+			}
+		});
+	});
+}
+
 export const SYNC_TIMEOUT_MS = 120_000;
 export const INIT_TIMEOUT_MS = 600_000;
 
@@ -175,6 +217,23 @@ export interface AutoIndexInput {
 	codegraphBusy?(cwd: string): boolean;
 	/** Runs `codegraph <args>` in `cwd`; true when it exited 0. `onSpawn` gets the pid of that process. */
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
+	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
+	rebuildOnOutdatedEngine?: boolean;
+	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
+	staleEngine?(cwd: string): Promise<boolean>;
+}
+
+/**
+ * Whether the caller asked for a rebuild on the stale-engine warning and the probe reports one. The probe is
+ * read-only and advisory: it never throws here, and a failure means not stale, so the ordinary sync proceeds.
+ */
+export async function indexNeedsRebuild(input: Pick<AutoIndexInput, "cwd" | "rebuildOnOutdatedEngine" | "staleEngine">): Promise<boolean> {
+	if (input.rebuildOnOutdatedEngine === false || input.staleEngine === undefined) return false;
+	try {
+		return await input.staleEngine(input.cwd);
+	} catch {
+		return false;
+	}
 }
 
 /** Subagent children of one parent share the parent's project: a /reload is not a new session. */
@@ -263,6 +322,9 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			// An init holds the index: nothing may touch it meanwhile, and this session leaves it to that one.
 			// A sync holding it is different: the index exists, so this request is coalesced into it instead.
 			if (input.lock?.isHeld(input.cwd) && (input.lock.isInitRunning?.(input.cwd) ?? true)) return { action, ok: true, joined: true };
+			// The stale-engine warning turns a sync into a full rebuild: the rebuild is coordinated by the init lock
+			// exactly like the version-marker rebuild, so two sessions never rebuild the same index at once.
+			if (await indexNeedsRebuild(input)) return await reindex(input);
 			announce();
 			if (input.sync === undefined) return { action, ok: await input.run(["sync", "-q"], input.cwd, SYNC_TIMEOUT_MS) };
 			const outcome = await input.sync.request(input.cwd, (onSpawn) => runSyncAttempt(input, onSpawn));
@@ -296,22 +358,15 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 }
 
 /**
- * Rebuilds an index that another engine version built (`codegraph index`), coordinated exactly like an init: the
- * init lock covers the whole rebuild and records its process, and a busy lock means another writer is at work,
- * so this session joins instead of running.
+ * Rebuilds an index another engine version built (`codegraph index`), coordinated exactly like an init: the init
+ * lock covers the whole rebuild and records its process, and a busy lock means another writer is at work, so this
+ * session joins instead of running. The same path serves the version-marker mismatch and the stale-engine warning.
  */
 async function reindex(input: AutoIndexInput): Promise<AutoIndexResult> {
 	const action = "reindex";
-	const attempt = input.lock?.acquire(input.cwd);
-	if (attempt?.status === "busy") return { action, ok: true, joined: true };
-	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
-	try {
-		try { input.onStart?.(action); } catch { /* telling the user is never worth stopping the index */ }
-		const ok = await input.run(["index", "-q"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
-		return { action, ok };
-	} finally {
-		attempt?.release();
-	}
+	const outcome = await runRebuildAttempt(input, () => {}, () => { try { input.onStart?.(action); } catch { /* telling the user is never worth stopping the index */ } });
+	if (!outcome.ran) return { action, ok: true, joined: true };
+	return { action, ok: outcome.ok };
 }
 
 /** The seed copy for real runs: a plain file copy of the db, staged by {@link seedWorktreeIndex}. */
@@ -343,6 +398,31 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the sync */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the sync */ }
 		});
+		return { ran: true, ok };
+	} finally {
+		attempt?.release();
+	}
+}
+
+/**
+ * One rebuild attempt under the coordination: it runs `codegraph index`, or the index was locked and nothing ran.
+ * Exactly like {@link runSyncAttempt} but with the full rebuild command and the init kind of the package's index
+ * lock, because a rebuild rewrites the whole index like an init, so the explorer's prefetch is skipped during it.
+ * `onRun`, when given, fires after the lock is taken and before the command, only when this attempt really runs.
+ */
+export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
+	const attempt = input.lock?.acquire(input.cwd);
+	if (attempt?.status === "busy") return { ran: false };
+	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
+	try {
+		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
+		const ok = await input.run(["index", "-q"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => {
+			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
+			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
+		});
+		if (ok && onSuccess) {
+			try { await onSuccess(); } catch { /* an unrecorded version is safer than a false marker */ }
+		}
 		return { ran: true, ok };
 	} finally {
 		attempt?.release();

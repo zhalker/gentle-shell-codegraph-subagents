@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
-import { CHILD_ENV, codegraphEngineVersion, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
+import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
@@ -37,11 +37,15 @@ function sessionEngineVersion(reason: SessionStartReason): Promise<string | unde
 }
 
 // Starts the index sync (or first init, or a rebuild for a new engine version) and then the daemon warm-up in the
-// background; the session never waits for them.
+// background; the session never waits for them. The config/policy gate arrives with the chain's
+// configuration slice; this slice only threads the stale-engine rebuild switches.
 function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): void {
 	const say = (text: string, level: "info" | "warning") => {
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
+	// The rebuild-on-warning default is on per the feature requirement; the switch for it lands with the
+	// configuration slice, which is also where /codegraph enable|disable and the consent prompt live.
+	const rebuildOnOutdatedEngine = undefined;
 	sessionEngineVersion(reason).then((engineVersion) => prepareProject({
 		cwd: ctx.cwd,
 		env: process.env,
@@ -53,6 +57,8 @@ function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): void
 		run: runCodegraph,
 		lock: realInitLock,
 		sync: realSyncLock,
+		staleEngine: codegraphIndexStale,
+		rebuildOnOutdatedEngine,
 		warm: (cwd) => warmUpDaemon(cwd),
 		onStart: (action) => say(
 			action === "init" ? "creating the CodeGraph index of this project..."
@@ -121,7 +127,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", (_event, ctx) => {
 		firstPromptSeen = false;
 		// A long session's index is only as fresh as its last sync, so a compaction asks for one in the
-		// background: never an init, never a notification, and its result goes to sync.log.
+		// background: never an init, never a notification, and its result goes to sync.log. The policy gate
+		// arrives with the chain's configuration slice; here only the stale-engine rebuild switches are threaded.
 		void compactionSync({
 			cwd: ctx.cwd,
 			env: process.env,
@@ -129,6 +136,9 @@ export default function (pi: ExtensionAPI) {
 			lock: realInitLock,
 			sync: realSyncLock,
 			run: runCodegraph,
+			staleEngine: codegraphIndexStale,
+			engineVersion: () => sessionEngineVersion("startup"),
+			writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
 			log: (entry) => logSync(entry),
 		});
 	});
@@ -143,11 +153,12 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", async (event, ctx) => {
-		startAutoIndex(event.reason, ctx);
+		void startAutoIndex(event.reason, ctx);
 		// Seed the session repo's unindexed worktrees in the background, so the index exists before the first
 		// subagent child is handed one. Never waits, never announces: a skipped worktree costs nothing. Each
 		// worktree is a file copy plus one sync in that tree, so it answers with its own files, not the main
-		// checkout's.
+		// checkout's. The index policy provider that can withhold a worktree arrives with the chain's
+		// configuration slice.
 		if (event.reason !== "reload") {
 			void Promise.resolve().then(() => seedSessionWorktrees({ cwd: ctx.cwd, exists: existsSync, sourceBusy: (commonRoot) => isInitLocked(ctx.cwd) || isInitLocked(commonRoot), copy: (from, to) => {
 				try { copyFileSync(from, to); return true; } catch { return false; }
@@ -164,6 +175,7 @@ export default function (pi: ExtensionAPI) {
 				try {
 					const e = payload as { sessionId?: unknown } | undefined;
 					if (!e || e.sessionId !== ctx.sessionManager.getSessionId()) return;
+					// The same per-root index policy as the scan above: an event never bypasses it.
 					void Promise.resolve().then(() => seedSessionWorktrees({ cwd: ctx.cwd, exists: existsSync, sourceBusy: (commonRoot) => isInitLocked(ctx.cwd) || isInitLocked(commonRoot), copy: (from, to) => {
 						try { copyFileSync(from, to); return true; } catch { return false; }
 					}, run: runCodegraph, lock: realInitLock, readSourceIndexVersion: (commonRoot) => readIndexVersionMarker(commonRoot, existsSync), writeIndexVersion: (root, version) => writeIndexVersionMarker(root, version) })).catch(() => {});
@@ -213,6 +225,8 @@ export default function (pi: ExtensionAPI) {
 				alreadySent,
 				isUserPrompt,
 			});
+			// The project disabled/exclusion gate arrives with the chain's configuration slice; until then the
+			// notice and the prefetch behave as before.
 			const notice = chooseIndexNotice({
 				cwd: ctx.cwd,
 				selectedTools: noticeTools(event.systemPromptOptions?.selectedTools ?? [], process.env.GENTLE_PI_AGENTS_REQUESTED_TOOLS, child),
@@ -252,4 +266,5 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 	});
+
 }
