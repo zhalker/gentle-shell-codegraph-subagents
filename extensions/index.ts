@@ -6,7 +6,6 @@ import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
-import { gateAutomaticOperation, persistLocalPreference, runtimeConfig, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
 import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
@@ -29,27 +28,6 @@ function safeRepair(run: () => RepairOutcome): RepairOutcome | undefined {
 	}
 }
 
-// Resolves the effective CodeGraph config for one project directory, reading the global and policy files
-// under gentle-pi's config home and the project's own local file. Cheap and safe to run per session start,
-// compaction and prompt: a missing file falls back normally and only a broken managed policy fails closed.
-// It is also the worktree seeding policy provider: seedSessionWorktrees calls it once for the main checkout and
-// once per worktree root, so each root resolves its own local file against the same global and policy files.
-function projectConfig(cwd: string) {
-	const configHome = resolveConfigHome({ home: homedir(), env: process.env, prefix: process.env.GENTLE_SHELL_PREFIX });
-	return runtimeConfig(cwd, configHome);
-}
-
-// Asks before the first index of a project. False when there is no UI to ask (fail closed) or the user
-// declines; true only on an explicit yes. Invoked only when the resolved config asks before the first index.
-async function requestFirstIndexConsent(ctx: ExtensionContext): Promise<boolean> {
-	if (!ctx.hasUI) return false;
-	try {
-		return await ctx.ui.confirm("CodeGraph", "This project has no CodeGraph index. Build one now? It may take several minutes on large projects.");
-	} catch {
-		return false;
-	}
-}
-
 // The engine version is asked once per process; a subagent child or a /reload does no index work worth it.
 let engineVersionProbe: Promise<string | undefined> | undefined;
 function sessionEngineVersion(reason: SessionStartReason): Promise<string | undefined> {
@@ -59,38 +37,15 @@ function sessionEngineVersion(reason: SessionStartReason): Promise<string | unde
 }
 
 // Starts the index sync (or first init, or a rebuild for a new engine version) and then the daemon warm-up in the
-// background; the session never waits for them. The policy gate runs first, before any process is spawned.
-async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): Promise<void> {
+// background; the session never waits for them. The config/policy gate arrives with the chain's
+// configuration slice; this slice only threads the stale-engine rebuild switches.
+function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): void {
 	const say = (text: string, level: "info" | "warning") => {
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
-	// The policy gate applies to the session's own project work. A child sharing its parent's project does
-	// none, and a reload does none, so neither is gated here (a child handed its own worktree seeds or inits it
-	// through prepareProject, and that child path is still ungated; the parent's background seeding of sibling
-	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
-	// version probe, so a disabled or consent-withheld project spawns nothing.
-	let rebuildOnOutdatedEngine: boolean | undefined;
-	if (reason !== "reload" && process.env[CHILD_ENV] !== "1") {
-		try {
-			const config = projectConfig(ctx.cwd);
-			const gate = gateAutomaticOperation(config, existsSync(join(ctx.cwd, ".codegraph")));
-			if (!gate.allowed) {
-				if (gate.reason === "disabled") {
-					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
-				} else {
-					// A first index requires explicit consent; without a UI there is no way to ask, so nothing starts.
-					const consented = await requestFirstIndexConsent(ctx);
-					if (!consented) {
-						say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
-					}
-				}
-				return;
-			}
-			rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
-		} catch {
-			// A gate that cannot be evaluated must never break startup: fall through to the default path.
-		}
-	}
+	// The rebuild-on-warning default is on per the feature requirement; the switch for it lands with the
+	// configuration slice, which is also where /codegraph enable|disable and the consent prompt live.
+	const rebuildOnOutdatedEngine = undefined;
 	sessionEngineVersion(reason).then((engineVersion) => prepareProject({
 		cwd: ctx.cwd,
 		env: process.env,
@@ -173,9 +128,7 @@ export default function (pi: ExtensionAPI) {
 		firstPromptSeen = false;
 		// A long session's index is only as fresh as its last sync, so a compaction asks for one in the
 		// background: never an init, never a notification, and its result goes to sync.log. The policy gate
-		// runs first, before any process is spawned: a disabled project requests no sync at all.
-		const config = projectConfig(ctx.cwd);
-		if (!config.enabled) return;
+		// arrives with the chain's configuration slice; here only the stale-engine rebuild switches are threaded.
 		void compactionSync({
 			cwd: ctx.cwd,
 			env: process.env,
@@ -184,7 +137,6 @@ export default function (pi: ExtensionAPI) {
 			sync: realSyncLock,
 			run: runCodegraph,
 			staleEngine: codegraphIndexStale,
-			rebuildOnOutdatedEngine: config.sync.rebuildOnOutdatedEngineWarning,
 			engineVersion: () => sessionEngineVersion("startup"),
 			writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
 			log: (entry) => logSync(entry),
@@ -205,14 +157,12 @@ export default function (pi: ExtensionAPI) {
 		// Seed the session repo's unindexed worktrees in the background, so the index exists before the first
 		// subagent child is handed one. Never waits, never announces: a skipped worktree costs nothing. Each
 		// worktree is a file copy plus one sync in that tree, so it answers with its own files, not the main
-		// checkout's. The index policy (S10) is read per root from the real config files before any lock, copy or
-		// sync: a disabled main project withholds every worktree, a disabled worktree or one that asks before its
-		// first index is withheld (a background seed has no UI to ask), and a config that cannot be resolved fails
-		// closed for that worktree.
+		// checkout's. The index policy provider that can withhold a worktree arrives with the chain's
+		// configuration slice.
 		if (event.reason !== "reload") {
 			void Promise.resolve().then(() => seedSessionWorktrees({ cwd: ctx.cwd, exists: existsSync, sourceBusy: (commonRoot) => isInitLocked(ctx.cwd) || isInitLocked(commonRoot), copy: (from, to) => {
 				try { copyFileSync(from, to); return true; } catch { return false; }
-			}, run: runCodegraph, lock: realInitLock, readSourceIndexVersion: (commonRoot) => readIndexVersionMarker(commonRoot, existsSync), writeIndexVersion: (root, version) => writeIndexVersionMarker(root, version), worktreePolicy: projectConfig })).catch(() => {});
+			}, run: runCodegraph, lock: realInitLock, readSourceIndexVersion: (commonRoot) => readIndexVersionMarker(commonRoot, existsSync), writeIndexVersion: (root, version) => writeIndexVersionMarker(root, version) })).catch(() => {});
 		}
 		// The precise hook, when it exists: gentle-pi emits its session worktree registry event on Pi's shared
 		// extension event bus every time a worktree joins the session's working set (explicit register today).
@@ -228,7 +178,7 @@ export default function (pi: ExtensionAPI) {
 					// The same per-root index policy as the scan above: an event never bypasses it.
 					void Promise.resolve().then(() => seedSessionWorktrees({ cwd: ctx.cwd, exists: existsSync, sourceBusy: (commonRoot) => isInitLocked(ctx.cwd) || isInitLocked(commonRoot), copy: (from, to) => {
 						try { copyFileSync(from, to); return true; } catch { return false; }
-					}, run: runCodegraph, lock: realInitLock, readSourceIndexVersion: (commonRoot) => readIndexVersionMarker(commonRoot, existsSync), writeIndexVersion: (root, version) => writeIndexVersionMarker(root, version), worktreePolicy: projectConfig })).catch(() => {});
+					}, run: runCodegraph, lock: realInitLock, readSourceIndexVersion: (commonRoot) => readIndexVersionMarker(commonRoot, existsSync), writeIndexVersion: (root, version) => writeIndexVersionMarker(root, version) })).catch(() => {});
 				} catch { /* a failed event-driven seed just falls back to the next scan */ }
 			});
 			if (typeof unsubscribeWorktreeEvent === "function") pi.on("session_shutdown", () => unsubscribeWorktreeEvent());
@@ -275,10 +225,9 @@ export default function (pi: ExtensionAPI) {
 				alreadySent,
 				isUserPrompt,
 			});
-			// A disabled or excluded project is not directed to CodeGraph: neither the index notice nor the
-			// explorer prefetch is produced for it.
-			const indexingDisabled = !projectConfig(ctx.cwd).enabled;
-			const notice = indexingDisabled ? undefined : chooseIndexNotice({
+			// The project disabled/exclusion gate arrives with the chain's configuration slice; until then the
+			// notice and the prefetch behave as before.
+			const notice = chooseIndexNotice({
 				cwd: ctx.cwd,
 				selectedTools: noticeTools(event.systemPromptOptions?.selectedTools ?? [], process.env.GENTLE_PI_AGENTS_REQUESTED_TOOLS, child),
 				isUserPrompt,
@@ -290,7 +239,7 @@ export default function (pi: ExtensionAPI) {
 			// The first prompt does wait for this, bounded by the daemon timeout; its outcome is always logged.
 			let outcome: PrefetchOutcome | undefined;
 			const started = Date.now();
-			const content = indexingDisabled ? undefined : await prefetchForExplorer({
+			const content = await prefetchForExplorer({
 				env: process.env,
 				prompt,
 				cwd: ctx.cwd,
@@ -318,38 +267,4 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// The /codegraph command reads and writes only the project's local preference file (and reads the global
-	// and policy files for status and the override check). Disabling never deletes the index, and enabling a
-	// project a managed policy still disables is reported as overridden, never as a silent success.
-	pi.registerCommand("codegraph", {
-		description: "Manage CodeGraph indexing for this project (enable, disable, status)",
-		getArgumentCompletions: (prefix) => {
-			const subcommands = ["enable", "disable", "status"].filter((name) => name.startsWith(prefix.trim()));
-			return subcommands.length > 0 ? subcommands.map((name) => ({ value: name, label: name })) : null;
-		},
-		handler: async (args, ctx) => {
-			const subcommand = (args.trim().split(/\s+/)[0] ?? "").toLowerCase();
-			const configHome = resolveConfigHome({ home: homedir(), env: process.env, prefix: process.env.GENTLE_SHELL_PREFIX });
-			if (subcommand === "status") {
-				const lines = statusLines(runtimeConfig(ctx.cwd, configHome));
-				ctx.ui.notify(`gentle-shell-codegraph-subagents: ${lines.join(" ")}`, "info");
-				return;
-			}
-			if (subcommand === "enable" || subcommand === "disable") {
-				const enabled = subcommand === "enable";
-				const result = persistLocalPreference(ctx.cwd, configHome, enabled);
-				if (result.status === "error") {
-					ctx.ui.notify(`gentle-shell-codegraph-subagents: could not save the local preference: ${result.error}`, "error");
-					return;
-				}
-				if (result.policyWins) {
-					ctx.ui.notify("gentle-shell-codegraph-subagents: saved `enabled: true` locally, but a managed policy still disables CodeGraph for this project.", "warning");
-				} else {
-					ctx.ui.notify(`gentle-shell-codegraph-subagents: CodeGraph indexing ${enabled ? "enabled" : "disabled"} for this project.`, "info");
-				}
-				return;
-			}
-			ctx.ui.notify("gentle-shell-codegraph-subagents: usage: /codegraph enable | disable | status", "warning");
-		},
-	});
 }
