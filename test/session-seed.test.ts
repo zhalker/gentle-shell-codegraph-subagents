@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { seedSessionWorktrees } from "../src/session-seed.ts";
 import { SYNC_TIMEOUT_MS } from "../src/autoindex.ts";
 import { codegraphWritingIndex, type InitLock } from "../src/initlock.ts";
+import { DEFAULT_CONFIG, type ResolvedConfig } from "../src/config.ts";
 
 const git = (cwd: string, args: string[]): void => {
 	const r = spawnSync("git", args, { cwd, encoding: "utf8" });
@@ -324,4 +325,102 @@ test("without a source lock, a writer starting after the initial gate prevents c
 	assert.equal(copies, 0);
 	assert.deepEqual(result.seeded, []);
 	assert.equal(result.skipped[0]?.reason, "the seed copy failed");
+});
+
+// --- Per-worktree index policy gate (S2-S4, S8-S10) ---
+
+const slash = (path: string): string => path.replaceAll("\\", "/");
+
+/** A resolved config for the policy provider double: the package defaults with the given overrides. */
+function policyConfig(overrides: { enabled?: boolean; askBeforeFirstIndex?: boolean } = {}): ResolvedConfig {
+	return {
+		...DEFAULT_CONFIG,
+		enabled: overrides.enabled ?? DEFAULT_CONFIG.enabled,
+		initialization: { ...DEFAULT_CONFIG.initialization, askBeforeFirstIndex: overrides.askBeforeFirstIndex ?? DEFAULT_CONFIG.initialization.askBeforeFirstIndex },
+		errors: [],
+	};
+}
+
+type PolicyProvider = (projectRoot: string) => ResolvedConfig;
+
+/**
+ * Seeds a repo with an index and the given number of worktrees, recording every lock, copy and sync. `makePolicy`
+ * receives the main checkout and the worktree roots (forward slashes) and returns the provider, or undefined for
+ * no gate at all.
+ */
+async function seedWithPolicy(count: number, makePolicy: (repo: string, worktrees: string[]) => PolicyProvider | undefined, t: { after(fn: () => void): void }) {
+	const { repo, worktrees, base } = repoWithWorktrees(count);
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const worktreePolicy = makePolicy(slash(repo), worktrees.map(slash));
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "seed");
+	const log: string[] = [];
+	const result = await seedSessionWorktrees({
+		cwd: repo,
+		exists: existsSync,
+		sourceBusy: () => false,
+		copy: (_from, to) => { log.push(`copy:${slash(to)}`); writeFileSync(to, "seed"); return true; },
+		run: (args, cwd) => { log.push(`run:${args.join(" ")}:${slash(cwd)}`); return Promise.resolve(true); },
+		lock: fakeLock(log),
+		...(worktreePolicy === undefined ? {} : { worktreePolicy }),
+	});
+	return { repo, worktrees, result, log };
+}
+
+test("a worktree whose own config disables CodeGraph gets no lock, copy, sync or index, while an allowed sibling still seeds", async (t) => {
+	const { repo, worktrees, result, log } = await seedWithPolicy(2, (_repo, wts) => (projectRoot) => policyConfig({ enabled: slash(projectRoot) !== wts[0] }), t);
+	const [off, on] = worktrees.map(slash) as [string, string];
+	assert.deepEqual(result.seeded, [join(worktrees[1]!, ".codegraph", "codegraph.db")], "only the allowed sibling is seeded");
+	assert.deepEqual(result.skipped, [{ worktree: off, reason: "the index policy withholds automatic seeding: worktree-disabled" }]);
+	assert.deepEqual(log, [`acquire:${on}`, `acquire:${repo}`, `copy:${on}/.codegraph/codegraph.db.seeding`, `release:${repo}`, `run:sync -q:${on}`, `release:${on}`], "the disabled worktree is never locked, copied into or synced");
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false, "no index directory is created in the disabled worktree");
+});
+
+test("a disabled main project blocks seeding in every worktree, even one whose own config enables CodeGraph", async (t) => {
+	const { worktrees, result, log } = await seedWithPolicy(2, (repo) => (projectRoot) => policyConfig({ enabled: slash(projectRoot) !== repo }), t);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, worktrees.map((wt) => ({ worktree: slash(wt), reason: "the index policy withholds automatic seeding: parent-disabled" })));
+	assert.deepEqual(log, [], "no lock, copy or sync runs anywhere");
+	for (const wt of worktrees) assert.equal(existsSync(join(wt, ".codegraph")), false);
+});
+
+test("a worktree whose config asks before the first index is never seeded automatically", async (t) => {
+	const { worktrees, result, log } = await seedWithPolicy(1, () => () => policyConfig({ askBeforeFirstIndex: true }), t);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [{ worktree: slash(worktrees[0]!), reason: "the index policy withholds automatic seeding: needs-consent" }]);
+	assert.deepEqual(log, []);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a policy that cannot be resolved fails closed for that worktree only", async (t) => {
+	const { repo, worktrees, result, log } = await seedWithPolicy(2, (_repo, wts) => (projectRoot) => {
+		if (slash(projectRoot) === wts[0]) throw new Error("unreadable config");
+		return policyConfig();
+	}, t);
+	const [broken, ok] = worktrees.map(slash) as [string, string];
+	assert.deepEqual(result.seeded, [join(worktrees[1]!, ".codegraph", "codegraph.db")]);
+	assert.deepEqual(result.skipped, [{ worktree: broken, reason: "the index policy could not be resolved: unreadable config" }]);
+	assert.deepEqual(log, [`acquire:${ok}`, `acquire:${repo}`, `copy:${ok}/.codegraph/codegraph.db.seeding`, `release:${repo}`, `run:sync -q:${ok}`, `release:${ok}`]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a main project whose policy cannot be resolved fails closed for every worktree", async (t) => {
+	const { worktrees, result, log } = await seedWithPolicy(1, (repo) => (projectRoot) => {
+		if (slash(projectRoot) === repo) throw new Error("malformed policy");
+		return policyConfig();
+	}, t);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [{ worktree: slash(worktrees[0]!), reason: "the index policy could not be resolved: malformed policy" }]);
+	assert.deepEqual(log, []);
+});
+
+test("an index policy that allows every worktree seeds exactly as no policy does", async (t) => {
+	const gated = await seedWithPolicy(2, () => () => policyConfig(), t);
+	const ungated = await seedWithPolicy(2, () => undefined, t);
+	const relative = (log: string[], repo: string, worktrees: string[]) => log.map((line) => worktrees.reduce((acc, wt, i) => acc.replaceAll(slash(wt), `<wt${i}>`), line.replaceAll(repo.replaceAll("\\", "/"), "<repo>").replaceAll(repo, "<repo>")));
+	assert.deepEqual(gated.result.seeded.length, 2);
+	assert.deepEqual(ungated.result.seeded.length, 2);
+	assert.deepEqual(gated.result.skipped, []);
+	assert.deepEqual(ungated.result.skipped, []);
+	assert.deepEqual(relative(gated.log, gated.repo, gated.worktrees), relative(ungated.log, ungated.repo, ungated.worktrees));
 });
