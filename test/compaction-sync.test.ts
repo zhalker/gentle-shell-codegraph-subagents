@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, write
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SYNC_TIMEOUT_MS, type SyncAttemptResult, type SyncRunOutcome, type SyncSpawn } from "../src/autoindex.ts";
+import { INIT_TIMEOUT_MS, SYNC_TIMEOUT_MS, type SyncAttemptResult, type SyncRunOutcome, type SyncSpawn } from "../src/autoindex.ts";
 import { compactionSync, compactionSyncLock, type CompactionSyncOutcome } from "../src/compaction-sync.ts";
 import { isInitLocked, isInitRunning, tryAcquireInitLock } from "../src/initlock.ts";
 
@@ -229,6 +229,99 @@ test("S2: unusable coordination state starts no sync at all (fail closed), and s
 	assert.equal(ran, false, "without its coordination state the package does not risk a second sync");
 	assert.deepEqual(result, { outcome: "skipped-coordination-unavailable" });
 	assert.equal(entries[0].outcome, "skipped-coordination-unavailable");
+});
+
+// --- The stale-engine warning (S1/S7): a compaction sync turns into a coordinated rebuild, not a second sync. ---
+
+test("S7: a stale-engine warning turns a compaction sync into a coordinated rebuild", async () => {
+	const calls: { args: string[]; cwd: string; timeoutMs: number }[] = [];
+	const { entries, log } = captured();
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log,
+		staleEngine: async () => true,
+		run: async (args, cwd, timeoutMs) => { calls.push({ args, cwd, timeoutMs }); return true; },
+	});
+	assert.deepEqual(calls, [{ args: ["index", "-q"], cwd: CWD, timeoutMs: INIT_TIMEOUT_MS }]);
+	assert.deepEqual(result, { outcome: "rebuilt" });
+	assert.equal(entries[0].outcome, "rebuilt");
+});
+
+test("S7: compaction records the engine version only after a successful rebuild", async () => {
+	for (const ok of [true, false]) {
+		const markers: string[] = [];
+		const result = await compactionSync({
+			cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+			staleEngine: async () => true,
+			engineVersion: async () => "1.6.4",
+			writeIndexVersion: (version) => { markers.push(version); },
+			run: async () => ok,
+		});
+		assert.equal(result.outcome, ok ? "rebuilt" : "failed");
+		assert.deepEqual(markers, ok ? ["1.6.4"] : []);
+	}
+});
+
+test("S7: a compaction whose engine is current stays a plain sync", async () => {
+	const calls: string[][] = [];
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+		staleEngine: async () => false,
+		run: async (args) => { calls.push(args); return true; },
+	});
+	assert.deepEqual(calls, [["sync", "-q"]]);
+	assert.deepEqual(result, { outcome: "synced" });
+});
+
+test("S7: the rebuild-on-warning behavior is on by default and can be turned off for compaction", async () => {
+	const calls: string[][] = [];
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+		rebuildOnOutdatedEngine: false,
+		staleEngine: async () => true,
+		run: async (args) => { calls.push(args); return true; },
+	});
+	assert.deepEqual(calls, [["sync", "-q"]]);
+	assert.deepEqual(result, { outcome: "synced" });
+});
+
+test("S7: a throwing stale-engine probe is treated as not stale and never fails the compaction sync", async () => {
+	const calls: string[][] = [];
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+		staleEngine: async () => { throw new Error("boom"); },
+		run: async (args) => { calls.push(args); return true; },
+	});
+	assert.deepEqual(calls, [["sync", "-q"]]);
+	assert.deepEqual(result, { outcome: "synced" });
+});
+
+test("S7: a failed stale-engine rebuild is logged as failed, never as rebuilt", async () => {
+	const { entries, log } = captured();
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log,
+		staleEngine: async () => true,
+		run: async () => false,
+	});
+	assert.deepEqual(result, { outcome: "failed" });
+	assert.equal(entries[0].outcome, "failed");
+});
+
+test("S7: a stale-engine rebuild is requested through the coordinator, like a sync", async () => {
+	const requests: string[] = [];
+	const { log } = captured();
+	await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), log,
+		staleEngine: async () => true,
+		sync: {
+			request: async (project, attempt) => {
+				requests.push(project);
+				assert.deepEqual(await attempt(() => {}), { ran: true, ok: true });
+				return { status: "ran", ok: true };
+			},
+		},
+		run: async (args, cwd) => args[0] === "index" && args[1] === "-q" && cwd === CWD,
+	});
+	assert.deepEqual(requests, [CWD]);
 });
 
 // --- The coordinator: one extension-started sync per project at a time, pending demand coalesced. ---
