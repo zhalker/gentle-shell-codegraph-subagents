@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph } from "../src/autoindex.ts";
+import { autoIndex, codegraphWritingIndex, INIT_TIMEOUT_MS, planIndexAction, runCodegraph, SYNC_TIMEOUT_MS } from "../src/autoindex.ts";
 import { realInitLock } from "../src/initlock.ts";
 
 type Calls = { args: string[]; cwd: string }[];
@@ -592,6 +592,53 @@ test("S7: an init holding the index is joined, not rebuilt over, even when the i
 	});
 	assert.deepEqual(log, ["lock:isHeld"], "an init holding the lock is joined before the stale probe");
 	assert.deepEqual(result, { action: "sync", ok: true, joined: true });
+});
+
+// --- The configured initialization timeout (S3/S6/S8): an override replaces the default for init and rebuild only. ---
+
+type TimedCalls = { args: string[]; timeoutMs: number }[];
+
+function timedRun(calls: TimedCalls) {
+	return async (args: string[], _cwd: string, timeoutMs: number) => {
+		calls.push({ args, timeoutMs });
+		return true;
+	};
+}
+
+test("S6: a configured initialization timeout is the timeout of the init", async () => {
+	const calls: TimedCalls = [];
+	const result = await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".git", "package.json"), initTimeoutMs: 180_000, run: timedRun(calls) });
+	assert.deepEqual(calls, [{ args: ["init", "-y"], timeoutMs: 180_000 }]);
+	assert.deepEqual(result, { action: "init", ok: true });
+});
+
+test("S6: a configured initialization timeout is the timeout of a full rebuild", async () => {
+	const calls: TimedCalls = [];
+	const result = await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), staleEngine: async () => true, initTimeoutMs: 180_000, run: timedRun(calls) });
+	assert.deepEqual(calls, [{ args: ["index", "-q"], timeoutMs: 180_000 }]);
+	assert.deepEqual(result, { action: "reindex", ok: true });
+});
+
+test("S3: without a configured timeout the init and the rebuild keep the ten-minute default", async () => {
+	const calls: TimedCalls = [];
+	await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".git", "package.json"), run: timedRun(calls) });
+	await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), staleEngine: async () => true, run: timedRun(calls) });
+	assert.equal(INIT_TIMEOUT_MS, 600_000);
+	assert.deepEqual(calls, [{ args: ["init", "-y"], timeoutMs: INIT_TIMEOUT_MS }, { args: ["index", "-q"], timeoutMs: INIT_TIMEOUT_MS }]);
+});
+
+test("S3: a configured initialization timeout leaves a plain sync on the sync timeout", async () => {
+	const calls: TimedCalls = [];
+	await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), initTimeoutMs: 180_000, run: timedRun(calls) });
+	assert.deepEqual(calls, [{ args: ["sync", "-q"], timeoutMs: SYNC_TIMEOUT_MS }]);
+});
+
+test("S3: an unusable configured timeout falls back to the ten-minute default", async () => {
+	for (const initTimeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+		const calls: TimedCalls = [];
+		await autoIndex({ cwd: CWD, env: {}, reason: "startup", exists: withFiles(".git", "package.json"), initTimeoutMs, run: timedRun(calls) });
+		assert.deepEqual(calls, [{ args: ["init", "-y"], timeoutMs: INIT_TIMEOUT_MS }], `initTimeoutMs ${initTimeoutMs}`);
+	}
 });
 
 // --- Real CodeGraph CLI: the promises, observed on disk and through the CLI. ---

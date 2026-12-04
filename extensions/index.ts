@@ -70,6 +70,8 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
 	// version probe, so a disabled or consent-withheld project spawns nothing.
 	let rebuildOnOutdatedEngine: boolean | undefined;
+	// The configured timeout of this project's init or full rebuild; undefined keeps the package default.
+	let initTimeoutMs: number | undefined;
 	if (reason !== "reload" && process.env[CHILD_ENV] !== "1") {
 		try {
 			const config = projectConfig(ctx.cwd);
@@ -87,6 +89,7 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 				}
 			}
 			rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
+			initTimeoutMs = config.initialization.timeoutMinutes * 60_000;
 		} catch {
 			// A gate that cannot be evaluated must never break startup: fall through to the default path.
 		}
@@ -104,6 +107,7 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 		sync: realSyncLock,
 		staleEngine: codegraphIndexStale,
 		rebuildOnOutdatedEngine,
+		initTimeoutMs,
 		warm: (cwd) => warmUpDaemon(cwd),
 		onStart: (action) => say(
 			action === "init" ? "creating the CodeGraph index of this project..."

@@ -39,6 +39,12 @@ A project's local file can be as small as `{ "enabled": false }`.
 The defaults are exactly the current behavior: enabled, no exclusions, no prompt, ten-minute timeout. The
 rebuild-on-outdated-engine warning is enabled by default; set it to `false` to keep the plain sync.
 
+`timeoutMinutes` bounds the session-start `codegraph init` and the full `codegraph index` rebuild of that
+project: when it runs out, the process tree is killed and the start reports the failure. A sync (including the
+sync that follows a worktree seed) keeps its own two-minute limit, and a rebuild requested after a compaction
+keeps the ten-minute default. A subagent child and a session whose configuration cannot be resolved also use the
+default.
+
 ## Layers and precedence
 
 Lowest to highest: **default < global < local < policy (managed, mandatory)**.

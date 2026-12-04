@@ -219,6 +219,8 @@ export interface AutoIndexInput {
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
 	rebuildOnOutdatedEngine?: boolean;
+	/** The configured timeout of an init or a full rebuild of this project; absent or unusable means {@link INIT_TIMEOUT_MS}. A sync keeps {@link SYNC_TIMEOUT_MS}. */
+	initTimeoutMs?: number;
 	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
 	staleEngine?(cwd: string): Promise<boolean>;
 }
@@ -234,6 +236,12 @@ export async function indexNeedsRebuild(input: Pick<AutoIndexInput, "cwd" | "reb
 	} catch {
 		return false;
 	}
+}
+
+/** The timeout of an init or a full rebuild: the configured one when it is a finite positive number, else the default. */
+function initTimeout(input: Pick<AutoIndexInput, "initTimeoutMs">): number {
+	const configured = input.initTimeoutMs;
+	return typeof configured === "number" && Number.isFinite(configured) && configured > 0 ? configured : INIT_TIMEOUT_MS;
 }
 
 /** Subagent children of one parent share the parent's project: a /reload is not a new session. */
@@ -343,7 +351,7 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			}
 			announce();
 			// The lock records the pid of the init, so it stays held while that process lives, even after this session.
-			const initialised = await input.run(["init", "-y"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
+			const initialised = await input.run(["init", "-y"], input.cwd, initTimeout(input), (pid, options) => adopt(pid, options));
 			if (!initialised && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
 				// CodeGraph's own lock still names a live init: another party is building this index, not this session.
 				return { action, ok: true, joined: true };
@@ -380,7 +388,7 @@ function defaultCopySeed(from: string, to: string): boolean {
 }
 
 /** What one coordinated sync attempt needs: the project, the package's index lock and the way to run the CLI. */
-export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run">;
+export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run" | "initTimeoutMs">;
 
 /**
  * One sync attempt under the coordination. It takes the package's index lock for the whole run, so an init can
@@ -416,7 +424,7 @@ export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSp
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
 		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
-		const ok = await input.run(["index", "-q"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => {
+		const ok = await input.run(["index", "-q"], input.cwd, initTimeout(input), (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
 		});
