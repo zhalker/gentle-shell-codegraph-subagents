@@ -39,13 +39,37 @@ function sessionEngineVersion(reason: SessionStartReason): Promise<string | unde
 // Starts the index sync (or first init, or a rebuild for a new engine version) and then the daemon warm-up in the
 // background; the session never waits for them. The config/policy gate arrives with the chain's
 // configuration slice; this slice only threads the stale-engine rebuild switches.
-function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): void {
+async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext): Promise<void> {
 	const say = (text: string, level: "info" | "warning") => {
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
-	// The rebuild-on-warning default is on per the feature requirement; the switch for it lands with the
-	// configuration slice, which is also where /codegraph enable|disable and the consent prompt live.
-	const rebuildOnOutdatedEngine = undefined;
+	// The policy gate applies to the session's own project work. A child sharing its parent's project does
+	// none, and a reload does none, so neither is gated here (a child handed its own worktree seeds or inits it
+	// through prepareProject, and that child path is still ungated; the parent's background seeding of sibling
+	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
+	// version probe, so a disabled or consent-withheld project spawns nothing.
+	let rebuildOnOutdatedEngine: boolean | undefined;
+	if (reason !== "reload" && process.env[CHILD_ENV] !== "1") {
+		try {
+			const config = projectConfig(ctx.cwd);
+			const gate = gateAutomaticOperation(config, existsSync(join(ctx.cwd, ".codegraph")));
+			if (!gate.allowed) {
+				if (gate.reason === "disabled") {
+					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
+					return;
+				}
+				// A first index requires explicit consent; without a UI there is no way to ask, so nothing starts.
+				const consented = await requestFirstIndexConsent(ctx);
+				if (!consented) {
+					say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
+					return;
+				}
+			}
+			rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
+		} catch {
+			// A gate that cannot be evaluated must never break startup: fall through to the default path.
+		}
+	}
 	sessionEngineVersion(reason).then((engineVersion) => prepareProject({
 		cwd: ctx.cwd,
 		env: process.env,
