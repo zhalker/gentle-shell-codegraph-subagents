@@ -66,9 +66,9 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 	};
 	// The policy gate applies to the session's own project work. A child sharing its parent's project does
 	// none, and a reload does none, so neither is gated here (a child handed its own worktree seeds or inits it
-	// through prepareProject, and that child path is still ungated; the parent's background seeding of sibling
-	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
-	// version probe, so a disabled or consent-withheld project spawns nothing.
+	// through prepareProject, which gates that path per root with the worktreePolicy provider below; the parent's
+	// background seeding of sibling worktrees in session_start is gated per root through seedSessionWorktrees).
+	// The gate runs before the engine version probe, so a disabled or consent-withheld project spawns nothing.
 	let rebuildOnOutdatedEngine: boolean | undefined;
 	// The configured timeout of this project's init or full rebuild; undefined keeps the package default.
 	let initTimeoutMs: number | undefined;
@@ -108,6 +108,8 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 		staleEngine: codegraphIndexStale,
 		rebuildOnOutdatedEngine,
 		initTimeoutMs,
+		// Consulted only by a subagent child about to seed or initialise its own worktree (S10); a throw withholds it.
+		worktreePolicy: projectConfig,
 		warm: (cwd) => warmUpDaemon(cwd),
 		onStart: (action) => say(
 			action === "init" ? "creating the CodeGraph index of this project..."
