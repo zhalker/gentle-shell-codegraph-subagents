@@ -48,6 +48,12 @@ export function gateAutomaticOperation(config: ResolvedConfig, hasIndex: boolean
 	return { allowed: true };
 }
 
+/** Gate a child's own worktree without treating an available UI as consent. */
+export function gateChildWorktree(parent: ResolvedConfig, child: ResolvedConfig, hasIndex: boolean): GateDecision {
+	if (!parent.enabled) return { allowed: false, reason: "disabled" };
+	return gateAutomaticOperation(child, hasIndex);
+}
+
 /** What persisting the local preference did, and the effective config afterwards. */
 export type PersistPreferenceOutcome =
 	/** The local file now records the requested `enabled` value. */

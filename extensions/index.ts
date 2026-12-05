@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
-import { gateAutomaticOperation, persistLocalPreference, runtimeConfig, statusLines } from "../src/config-runtime.ts";
+import { gateAutomaticOperation, gateChildWorktree, persistLocalPreference, runtimeConfig, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
 import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
@@ -64,23 +64,26 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 	const say = (text: string, level: "info" | "warning") => {
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
-	// The policy gate applies to the session's own project work. A child sharing its parent's project does
-	// none, and a reload does none, so neither is gated here (a child handed its own worktree seeds or inits it
-	// through prepareProject, and that child path is still ungated; the parent's background seeding of sibling
-	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
-	// version probe, so a disabled or consent-withheld project spawns nothing.
+	// A child with its own worktree must obey both its own policy and its main checkout's policy.
+	// Children cannot grant first-index consent through their own UI.
 	let rebuildOnOutdatedEngine: boolean | undefined;
 	let timeoutMs: number | undefined;
-	if (reason !== "reload" && process.env[CHILD_ENV] !== "1") {
+	if (reason !== "reload") {
 		try {
+			const isChild = process.env[CHILD_ENV] === "1";
+			const worktree = isChild ? worktreeOf(ctx.cwd) : undefined;
 			const config = projectConfig(ctx.cwd);
-			const gate = gateAutomaticOperation(config, existsSync(join(ctx.cwd, ".codegraph")));
+			const hasIndex = existsSync(join(ctx.cwd, ".codegraph"));
+			const gate = worktree?.worktree
+				? gateChildWorktree(projectConfig(worktree.commonRoot), config, hasIndex)
+				: gateAutomaticOperation(config, hasIndex);
 			if (!gate.allowed) {
 				if (gate.reason === "disabled") {
 					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
 					return;
 				}
-				// A first index requires explicit consent; without a UI there is no way to ask, so nothing starts.
+				// A child cannot grant consent for its parent session's automatic work.
+				if (isChild) return;
 				const consented = await requestFirstIndexConsent(ctx);
 				if (!consented) {
 					say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
@@ -103,7 +106,8 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 				timeoutMs = config.initialization.timeoutMinutes * 60_000;
 			}
 		} catch {
-			// A gate that cannot be evaluated must never break startup: fall through to the default path.
+			// A failed policy lookup must not authorize automatic indexing.
+			return;
 		}
 	}
 	sessionEngineVersion(reason).then((engineVersion) => prepareProject({

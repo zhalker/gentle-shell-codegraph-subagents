@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	gateAutomaticOperation,
+	gateChildWorktree,
 	persistLocalPreference,
 	runtimeConfig,
 	statusLines,
@@ -110,6 +111,19 @@ test("gateAutomaticOperation withholds a first index when consent is asked and t
 test("gateAutomaticOperation allows a sync of an existing index even when consent is asked", () => {
 	const asking = resolved({ enabled: true, initialization: { askBeforeFirstIndex: true, timeoutMinutes: 10 } });
 	assert.deepEqual(gateAutomaticOperation(asking, true), { allowed: true });
+});
+
+test("child worktrees respect parent policy, own policy and first-index consent", () => {
+	const allowed = resolved();
+	const disabled = resolved({ enabled: false, disabledBy: "policy" });
+	const asking = resolved({ initialization: { askBeforeFirstIndex: true, timeoutMinutes: 10 } });
+	assert.deepEqual(gateChildWorktree(disabled, allowed, false), { allowed: false, reason: "disabled" });
+	assert.deepEqual(gateChildWorktree(disabled, allowed, true), { allowed: false, reason: "disabled" });
+	assert.deepEqual(gateChildWorktree(resolved({ enabled: false, disabledBy: "excluded" }), allowed, false), { allowed: false, reason: "disabled" });
+	assert.deepEqual(gateChildWorktree(allowed, disabled, false), { allowed: false, reason: "disabled" });
+	assert.deepEqual(gateChildWorktree(allowed, asking, false), { allowed: false, reason: "needs-consent" });
+	assert.deepEqual(gateChildWorktree(allowed, allowed, false), { allowed: true });
+	assert.deepEqual(gateChildWorktree(allowed, asking, true), { allowed: true });
 });
 
 test("gateAutomaticOperation allows an enabled project with no consent requirement", () => {
