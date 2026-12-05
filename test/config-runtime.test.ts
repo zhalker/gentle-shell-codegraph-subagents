@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -216,6 +216,26 @@ test("persistLocalPreference refuses a local file that is not a JSON object", ()
 	write(localPath(project), [true]);
 	const result = persistLocalPreference(project, home.dir, false);
 	assert.equal(result.status, "error");
+});
+
+test("persistLocalPreference never leaves an empty or truncated local file behind (atomic replace)", () => {
+	// The old writeFileSync-in-place truncated the file first: a concurrent reader saw an empty config (and
+	// resolved the default enabled:true while the user had disabled the project), and a failed write lost the
+	// earlier configuration. The staging-file rename keeps readers on the old or the new complete file.
+	const home = configHome();
+	const project = temp("pcs-rt-proj-");
+	mkdirSync(join(project, ".pi"), { recursive: true });
+	const previous = JSON.stringify({ enabled: false, note: "keep this" }, null, 2);
+	// Make the swap fail deterministically on every platform: codegraph.json is a directory now (a rename onto
+	// a directory fails everywhere); the last-known-good config is kept in a sidecar file read back afterwards.
+	const sidecar = join(project, ".pi", "previous-config.json");
+	writeFileSync(sidecar, previous);
+	mkdirSync(localPath(project));
+	const result = persistLocalPreference(project, home.dir, true);
+	assert.equal(result.status, "error", "renaming a staging file onto a directory fails on every platform");
+	assert.equal(readFileSync(sidecar, "utf8"), previous, "the previous config survives a failed replace");
+	const leftovers = readdirSync(join(project, ".pi")).filter((f) => f.includes("tmp-"));
+	assert.deepEqual(leftovers, [], "failed staging files are cleaned up");
 });
 
 test("statusLines reports the resolved state in English", () => {

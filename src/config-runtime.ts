@@ -5,7 +5,7 @@
 // This module never reads or writes a real user config on its own beyond the exact project/config-home
 // paths the caller passes in. `configHome` is resolved by the extension (src/tool-overlay.ts) and tests
 // always pass a session temp directory, so no user-global file is ever touched here.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
 	defaultConfigPaths,
@@ -95,7 +95,15 @@ export function persistLocalPreference(projectRoot: string, configHome: string, 
 
 	try {
 		mkdirSync(dirname(localPath), { recursive: true });
-		writeFileSync(localPath, JSON.stringify(base, null, 2) + "\n");
+		// An atomic replace: readers in other sessions see either the previous file or the new one, never a
+		// truncated or empty local config mid-write, and a failed write leaves the earlier configuration intact.
+		const staging = `${localPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		try {
+			writeFileSync(staging, JSON.stringify(base, null, 2) + "\n");
+			renameSync(staging, localPath);
+		} finally {
+			try { unlinkSync(staging); } catch { /* rename already consumed it, or it was never created */ }
+		}
 	} catch (error) {
 		return { status: "error", localPath, error: error instanceof Error ? error.message : String(error), resolved };
 	}
