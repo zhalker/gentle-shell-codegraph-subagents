@@ -247,6 +247,7 @@ export function resolveConfig(projectPath: string, sources: ConfigSources, platf
 	const global = parseConfig(globalSource.value, platform);
 	const local = parseConfig(localSource.value, platform);
 	const policy = parseConfig(policySource.value, platform);
+	const policyErrorsDigest = policy.errors.length > 0 ? policy.errors.join(": ") : undefined;
 
 	const errors = [
 		...(policySource.error !== undefined ? [`policy: ${policySource.error}`] : []),
@@ -293,6 +294,12 @@ export function resolveConfig(projectPath: string, sources: ConfigSources, platf
 		finalEnabled = false;
 		disabledBy = "policy";
 	} else if (policy.config.enabled === false) {
+		finalEnabled = false;
+		disabledBy = "policy";
+	} else if (policyErrorsDigest !== undefined) {
+		// A policy that parses but holds invalid values (wrong types, a non-array excludedProjects, ...)
+		// is not a valid managed policy: fail closed here too, because a typo in a mandatory restriction
+		// must not be silently relaxed. parseConfig already recorded the specific advisory errors above.
 		finalEnabled = false;
 		disabledBy = "policy";
 	} else if (local.config.enabled === false && policy.config.enabled !== true) {

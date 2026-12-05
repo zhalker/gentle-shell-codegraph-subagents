@@ -57,11 +57,12 @@ what lets a project opt back in after being excluded globally, and it is the one
 
 ## Managed policy safety
 
-The policy is the one layer that can fail closed. A policy file that exists but cannot be read, or whose JSON
-is malformed, disables the project (`disabledBy: "policy"`) instead of being silently treated as absent, so a
-broken mandatory policy can never permit initialization. A genuinely missing policy file (ENOENT) is no
-policy at all and falls back normally; an empty file counts as missing. Global and local files are advisory:
-a read or parse error there is surfaced in the resolution's `errors` but never blocks.
+The policy is the one layer that may fail closed. A policy file that exists but cannot be read, whose JSON
+is malformed, or that parses but holds invalid values, disables the project (`disabledBy: "policy"`) instead
+of being trusted, so a broken mandatory policy can never permit initialization it meant to restrict. Only a
+genuinely missing policy file (ENOENT) is no policy at all and falls back normally; an empty file counts as
+missing. Global and local files are advisory:
+a read, parse or validation error there is surfaced in the resolution's `errors` but never blocks.
 
 ## Path normalization
 
@@ -72,7 +73,9 @@ Windows, the trailing separator removed, and a mapped drive (`Y:\...`) unified w
 
 ## Validation
 
-An invalid value is reported and ignored, so a lower layer or the default fills that field. `timeoutMinutes`
+An invalid value is reported and ignored, so a lower layer or the default fills that field — except in the
+managed policy, where any validation error fails closed (see above), because a typo in a mandatory
+restriction must never relax it. `timeoutMinutes`
 must be a positive integer; `enabled`, `askBeforeFirstIndex` and `rebuildOnOutdatedEngineWarning` must be
 booleans; `excludedProjects` must be an array of non-empty strings. Unknown keys are ignored so newer fields
 do not break older packages. `readConfigFile` distinguishes a missing file (ENOENT) from a present-but-bad
@@ -80,26 +83,31 @@ one, and the policy layer turns the latter into a fail-closed disable (see above
 
 ## Gating
 
-`enabled: false` (or a project matched by an exclusion) stops the extension's automatic CodeGraph work for
+`enabled: false` (or a project matched by an exclusion) will stop the extension's automatic CodeGraph work for
 that project: no session-start sync or init, no compaction sync, no explorer prefetch and no first-prompt
-index notice. The gate runs before any process is spawned. A disabled project keeps its index on disk;
+index notice; the gate will run before any process is spawned. This wiring lands with the next chain slice:
+this revision ships the resolution layer only. A disabled project keeps its index on disk;
 disabling never deletes `.codegraph/`.
 
-When `askBeforeFirstIndex` is true and the project has no index, the extension asks for explicit consent
-before the first index. Without an interactive session there is no way to ask, so nothing starts (fail
-closed). A sync of an already-indexed project never asks, whatever this flag says.
+When `askBeforeFirstIndex` is true and the project has no index, the extension will ask for explicit consent
+before the first index (wiring pending, as above). Without an interactive session there is no way to ask, so
+nothing starts (fail closed). A sync of an already-indexed project never asks, whatever this flag says.
 
-## Commands
+## Commands (planned)
 
-- `/codegraph enable` writes `{ "enabled": true }` into the project's local file, re-enabling automatic
+These commands do not exist yet in this revision; they land with the wiring slice. They are specified here
+so the contract is reviewable before the wiring exists.
+
+- `/codegraph enable` will write `{ "enabled": true }` into the project's local file, re-enabling automatic
   indexing for this project (this overrides a global exclusion, but never a managed policy).
-- `/codegraph disable` writes `{ "enabled": false }`, disabling automatic indexing without deleting the index.
-- `/codegraph status` reports the resolved state for the project: enabled/disabled and the reason, the number
-  of excluded projects, whether the first index asks first, the timeout and the rebuild flag, plus any
+- `/codegraph disable` will write `{ "enabled": false }`, disabling automatic indexing without deleting the
+  index.
+- `/codegraph status` will report the resolved state for the project: enabled/disabled and the reason, the
+  number of excluded projects, whether the first index asks first, the timeout and the rebuild flag, plus any
   advisory errors.
 
-A local `enable` cannot override a managed policy: when the policy still disables the project, the command
-saves the preference but reports that the policy wins rather than claiming success.
+A local `enable` will not be able to override a managed policy: when the policy still disables the project,
+the command will save the preference but report that the policy wins rather than claiming success.
 
 ## Worktrees
 
@@ -121,9 +129,10 @@ These paths are exported by `src/config.ts` (`defaultConfigPaths`, `localConfigP
 
 ## Scope and limitations
 
-Gating covers the extension-owned startup, compaction and prefetch paths, the commands, and worktree
-seeding at session start (`src/session-seed.ts`) arrives with the chain's seeding-gate slice (#18); this
-revision ships the resolution layer only and no seeding policy behavior. A subagent child handed its own linked worktree as `workspace_root` still prepares an index for it
-through `prepareProject` without consulting this policy; that path is documented in `docs/known-limits.md`.
-The policy also does not claim control of an independently configured CodeGraph MCP server, another tool, or
-another machine — those writers and readers are outside this package's coordination.
+This revision ships only the resolution layer in `src/config.ts` and its tests; docs describe the contract
+that the pending wiring follows and any future-tense sections above name wiring or commands that do not exist
+yet in this revision. The per-root seeding gate at session start (`src/session-seed.ts`) arrives with the
+chain's seeding-gate slice (#18). A subagent child handed its own linked worktree as `workspace_root` still
+prepares an index for it through `prepareProject` without consulting this policy; that path is documented in
+`docs/known-limits.md`. The policy also does not claim control of an independently configured CodeGraph MCP
+server, another tool, or another machine — those writers and readers are outside this package's coordination.

@@ -240,14 +240,19 @@ test("readConfigFile distinguishes a missing file (ENOENT) from a present but un
 	assert.ok((result as { error: string }).error.length > 0);
 });
 
-function withFileError(policyError: string): unknown {
-	// Mirror readConfigFile's envelope shape (ok/missing/error carry a Symbol marker no JSON can fake).
-	const result = readConfigFile(join("x", "y.json"));
+/**
+ * Mirrors a readConfigFile envelope (they carry a Symbol marker no JSON can fake), built from a
+ * guaranteed-missing file's marker so it cannot depend on the current working directory (review
+ * finding R3-test-envelope-helper-cwd-dependent).
+ */
+function withFileMarker(envelope: Record<string, unknown>): unknown {
+	const result = readConfigFile(join(temp("pcs-marker-"), "absent.json"));
 	const marker = Object.getOwnPropertySymbols(result)[0];
-	const envelope = { status: "error", error: policyError } as Record<PropertyKey, unknown>;
 	if (marker !== undefined) envelope[marker] = true;
 	return envelope;
 }
+const withFileError = (error: string) => withFileMarker({ status: "error", error });
+
 test("a present but malformed or unreadable managed policy fails closed instead of permitting initialization", () => {
 	const proj = temp("pcs-policy-bad-");
 	const out = resolveConfig(proj, {
@@ -266,6 +271,25 @@ test("a missing managed policy (ENOENT) is no policy, so resolution falls back n
 	assert.equal(out.enabled, true);
 	assert.equal(out.disabledBy, undefined);
 	assert.deepEqual(out.errors, []);
+});
+
+test("a parseable but invalid policy fails closed too: wrong-type enabled, bad excludedProjects", () => {
+	// A mandatory policy that parses but holds invalid values must never relax a restriction (review
+	// finding R3-policy-invalid-field-fails-open): any parse-layer error in the policy fails closed.
+	// Only a real file-read envelope (marked) unwraps to the parsed value; the marker is what no JSON can fake.
+	for (const invalidPolicy of [
+		{ codegraph: { enabled: "false" } },
+		{ codegraph: { excludedProjects: "everything" } },
+		["top-level array"],
+	]) {
+		const out = resolveConfig(temp("pcs-policy-valid-json-"), {
+			policy: withFileMarker({ status: "ok", value: invalidPolicy }),
+			local: { enabled: true },
+		});
+		assert.equal(out.enabled, false, JSON.stringify(invalidPolicy));
+		assert.equal(out.disabledBy, "policy");
+		assert.ok(out.errors.some((e) => e.startsWith("policy: ")));
+	}
 });
 
 test("a malformed global or local file is advisory: its error is surfaced but it does not block", () => {
