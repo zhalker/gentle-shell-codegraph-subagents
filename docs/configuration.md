@@ -1,10 +1,8 @@
 # Configuration
 
 The CodeGraph index policy is driven by three JSON configuration layers, resolved for each project the
-package sees. This PR adds the resolution layer: `src/config.ts` supplies the schema, validation,
-precedence and normalization. The runtime wiring — startup, compaction, the explorer prefetch and the
-`/codegraph` command that reads and writes the local file — lands in the next chain slice and is pending
-in this revision. The schema, precedence and file locations below are the contract that wiring follows.
+package sees. `src/config.ts` supplies the schema, validation, precedence and normalization. Runtime wiring
+applies the policy to startup, compaction, explorer prefetch and the `/codegraph` command.
 
 ## Schema
 
@@ -83,20 +81,16 @@ one, and the policy layer turns the latter into a fail-closed disable (see above
 
 ## Gating
 
-`enabled: false` (or a project matched by an exclusion) will stop the extension's automatic CodeGraph work for
+`enabled: false` (or a project matched by an exclusion) stops the extension's automatic CodeGraph work for
 that project: no session-start sync or init, no compaction sync, no explorer prefetch and no first-prompt
-index notice; the gate will run before any process is spawned. This wiring lands with the next chain slice:
-this revision ships the resolution layer only. A disabled project keeps its index on disk;
+index notice. The gate runs before any process is spawned. A disabled project keeps its index on disk;
 disabling never deletes `.codegraph/`.
 
-When `askBeforeFirstIndex` is true and the project has no index, the extension will ask for explicit consent
-before the first index (wiring pending, as above). Without an interactive session there is no way to ask, so
+When `askBeforeFirstIndex` is true and the project has no index, the extension asks for explicit consent
+before the first index. Without an interactive session there is no way to ask, so
 nothing starts (fail closed). A sync of an already-indexed project never asks, whatever this flag says.
 
-## Commands (planned)
-
-These commands do not exist yet in this revision; they land with the wiring slice. They are specified here
-so the contract is reviewable before the wiring exists.
+## Commands
 
 - `/codegraph enable` will write `{ "enabled": true }` into the project's local file, re-enabling automatic
   indexing for this project (this overrides a global exclusion, but never a managed policy).
@@ -113,9 +107,8 @@ the command will save the preference but report that the policy wins rather than
 
 A linked worktree resolves its own config (its own local file, else global, else default). A disabled main
 project prevents automatic index/seed in every worktree regardless of the worktree's own config; an enabled
-parent hands the decision to the worktree. When asking before the first index is enabled, the automatic
-operation is always withheld (`needs-consent`): being able to ask is not consent, so nothing starts until the
-extension obtains an explicit consent.
+parent hands the decision to the worktree. Background seeding and child sessions withhold a first index when
+consent is required (`needs-consent`); a parent session can request explicit consent for its own worktree.
 
 ## File locations
 
@@ -129,10 +122,8 @@ These paths are exported by `src/config.ts` (`defaultConfigPaths`, `localConfigP
 
 ## Scope and limitations
 
-This revision ships only the resolution layer in `src/config.ts` and its tests; docs describe the contract
-that the pending wiring follows and any future-tense sections above name wiring or commands that do not exist
-yet in this revision. The per-root seeding gate at session start (`src/session-seed.ts`) arrives with the
-chain's seeding-gate slice (#18). A subagent child handed its own linked worktree as `workspace_root` still
-prepares an index for it through `prepareProject` without consulting this policy; that path is documented in
-`docs/known-limits.md`. The policy also does not claim control of an independently configured CodeGraph MCP
-server, another tool, or another machine — those writers and readers are outside this package's coordination.
+The extension applies the policy to startup, compaction, prefetch and worktree seeding. A child in its own
+linked worktree checks both the main checkout's policy and its own before preparing an index; a first index
+requiring consent is withheld in a child session. The policy does not claim control of an independently
+configured CodeGraph MCP server, another tool, or another machine — those writers and readers are outside
+this package's coordination.

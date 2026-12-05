@@ -12,8 +12,13 @@ import {
 	gateChildWorktree,
 	persistLocalPreference,
 	runtimeConfig,
+	startGatedAutoIndex,
 	statusLines,
+	type AutoIndexStartInput,
+	type AutoIndexStartOptions,
 } from "../src/config-runtime.ts";
+import { CHILD_ENV, prepareProject, type PrepareResult } from "../src/autoindex.ts";
+import { worktreeOf } from "../src/worktree.ts";
 import {
 	GLOBAL_CONFIG_FILENAME,
 	LOCAL_CONFIG_FILENAME,
@@ -385,4 +390,181 @@ test("a malformed managed policy fails closed for every worktree, whatever their
 	assert.deepEqual(result.seeded, []);
 	assert.deepEqual(result.skipped, [withheld(worktrees[0]!, "parent-disabled")]);
 	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+// --- The child's own-worktree startup gate, through the seam extensions/index.ts startAutoIndex calls (S4, S8, S10) ---
+// startAutoIndex hands startGatedAutoIndex the production pieces: `config: projectConfig` (runtimeConfig per root),
+// `exists: existsSync`, `worktreeOf`, its consent prompt, and a `prepare` that runs prepareProject. Here `config`
+// reads real files under a temp config home, the cwd is a real linked worktree, and `prepare` runs the real
+// prepareProject as a subagent child (a real seed copy of the main index) with a recording fake CLI.
+
+type StartRecord = {
+	started: boolean;
+	prepared: AutoIndexStartOptions[];
+	consentAsked: number;
+	said: string[];
+	runs: string[][];
+	results: PrepareResult[];
+};
+
+async function startAsChild(cwd: string, homeDir: string, over: Partial<AutoIndexStartInput> = {}): Promise<StartRecord> {
+	const record: StartRecord = { started: false, prepared: [], consentAsked: 0, said: [], runs: [], results: [] };
+	const pending: Promise<void>[] = [];
+	record.started = await startGatedAutoIndex({
+		reason: "startup",
+		cwd,
+		isChild: true,
+		// A UI is present: the child must still never treat it as first-index consent.
+		hasUI: true,
+		config: (root) => runtimeConfig(root, homeDir),
+		exists: existsSync,
+		worktreeOf,
+		requestConsent: async () => { record.consentAsked++; return true; },
+		say: (text) => { record.said.push(text); },
+		prepare: (options) => {
+			record.prepared.push(options);
+			pending.push(prepareProject({
+				cwd,
+				env: { [CHILD_ENV]: "1" },
+				reason: "startup",
+				exists: existsSync,
+				sourceBusy: () => false,
+				run: async (args) => { record.runs.push(args); return true; },
+				warm: async () => true,
+				...options,
+			}).then((result) => { record.results.push(result); }));
+		},
+		...over,
+	});
+	await Promise.all(pending);
+	return record;
+}
+
+/** The observable effects of a child start the policy withheld: no preparation, no prompt, no CLI, no copy. */
+function assertWithheld(record: StartRecord, worktree: string): void {
+	assert.equal(record.started, false);
+	assert.deepEqual(record.prepared, [], "prepareProject is never called");
+	assert.equal(record.consentAsked, 0, "a child never asks for first-index consent");
+	assert.deepEqual(record.runs, [], "no codegraph process is started");
+	assert.equal(existsSync(join(worktree, ".codegraph")), false, "the main index is not copied into the worktree");
+}
+
+test("a child in its own worktree with no config files prepares it: the main index is seeded and synced (S3, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const record = await startAsChild(worktrees[0]!, home.dir);
+	assert.equal(record.started, true);
+	assert.deepEqual(record.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.equal(record.consentAsked, 0);
+	assert.deepEqual(record.said, []);
+	assert.deepEqual(record.runs, [["sync", "-q"]]);
+	assert.deepEqual(record.results.map((r) => r.index), [{ action: "seed", ok: true }]);
+	assert.equal(readFileSync(seededDb(worktrees[0]!), "utf8"), "main index");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index");
+});
+
+test("a child in its own worktree is withheld when the main project is disabled, even if the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktrees[0]!), { enabled: true });
+	const record = await startAsChild(worktrees[0]!, home.dir);
+	assertWithheld(record, worktrees[0]!);
+	assert.deepEqual(record.said, ["CodeGraph indexing is disabled for this project (configuration)"]);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted");
+});
+
+test("a child in its own worktree is withheld when the worktree itself is disabled under an enabled main project (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktrees } = indexedRepoWithWorktrees(1, t);
+	write(localPath(worktrees[0]!), { enabled: false });
+	const record = await startAsChild(worktrees[0]!, home.dir);
+	assertWithheld(record, worktrees[0]!);
+	assert.deepEqual(record.said, ["CodeGraph indexing is disabled for this project (local)"]);
+});
+
+test("a child in its own worktree whose config asks before the first index does no work and asks nothing, even with a UI (S8, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { initialization: { askBeforeFirstIndex: true } } });
+	const record = await startAsChild(worktrees[0]!, home.dir);
+	assertWithheld(record, worktrees[0]!);
+	assert.deepEqual(record.said, []);
+});
+
+test("a child in its own worktree does no work when the main project's config lookup fails", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	const record = await startAsChild(cwd, home.dir, {
+		config: (root) => {
+			if (root !== cwd) throw new Error("policy lookup failed");
+			return runtimeConfig(root, home.dir);
+		},
+	});
+	assertWithheld(record, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("a child in its own worktree does no work when its own config lookup fails", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	const record = await startAsChild(cwd, home.dir, {
+		config: (root) => {
+			if (root === cwd) throw new Error("local lookup failed");
+			return runtimeConfig(root, home.dir);
+		},
+	});
+	assertWithheld(record, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("the parent session still asks before a first index and prepares with the config re-read after consent (preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const project = temp("pcs-rt-proj-");
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	write(home.globalPath(), { codegraph: { initialization: { askBeforeFirstIndex: true, timeoutMinutes: 3 } } });
+	const prepared: AutoIndexStartOptions[] = [];
+	const said: string[] = [];
+	let asked = 0;
+	const base: AutoIndexStartInput = {
+		reason: "startup",
+		cwd: project,
+		isChild: false,
+		hasUI: true,
+		config: (root) => runtimeConfig(root, home.dir),
+		exists: existsSync,
+		worktreeOf,
+		requestConsent: async () => { asked++; return true; },
+		say: (text) => { said.push(text); },
+		prepare: (options) => { prepared.push(options); },
+	};
+	assert.equal(await startGatedAutoIndex(base), true);
+	assert.equal(asked, 1);
+	assert.deepEqual(prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 3 * 60_000 }]);
+	assert.deepEqual(said, []);
+
+	assert.equal(await startGatedAutoIndex({ ...base, requestConsent: async () => { asked++; return false; } }), false);
+	assert.equal(asked, 2);
+	assert.equal(prepared.length, 1, "a declined consent prepares nothing");
+	assert.deepEqual(said, ["CodeGraph first index skipped: consent was not given"]);
+});
+
+test("a /reload skips the policy lookup and hands preparation no policy values, as before (preserved)", async () => {
+	const prepared: AutoIndexStartOptions[] = [];
+	const started = await startGatedAutoIndex({
+		reason: "reload",
+		cwd: "unused",
+		isChild: false,
+		hasUI: true,
+		config: () => { throw new Error("a reload never reads the config"); },
+		exists: () => { throw new Error("a reload never probes the index"); },
+		worktreeOf: () => { throw new Error("a reload never inspects the worktree"); },
+		requestConsent: async () => { throw new Error("a reload never asks"); },
+		say: () => {},
+		prepare: (options) => { prepared.push(options); },
+	});
+	assert.equal(started, true);
+	assert.deepEqual(prepared, [{ rebuildOnOutdatedEngine: undefined, timeoutMs: undefined }]);
 });

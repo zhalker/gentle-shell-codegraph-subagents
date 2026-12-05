@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
-import { gateAutomaticOperation, gateChildWorktree, persistLocalPreference, runtimeConfig, statusLines } from "../src/config-runtime.ts";
+import { persistLocalPreference, runtimeConfig, startGatedAutoIndex, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
 import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
@@ -64,52 +64,30 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 	const say = (text: string, level: "info" | "warning") => {
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
-	// A child with its own worktree must obey both its own policy and its main checkout's policy.
-	// Children cannot grant first-index consent through their own UI.
-	let rebuildOnOutdatedEngine: boolean | undefined;
-	let timeoutMs: number | undefined;
-	if (reason !== "reload") {
-		try {
-			const isChild = process.env[CHILD_ENV] === "1";
-			const worktree = isChild ? worktreeOf(ctx.cwd) : undefined;
-			const config = projectConfig(ctx.cwd);
-			const hasIndex = existsSync(join(ctx.cwd, ".codegraph"));
-			const gate = worktree?.worktree
-				? gateChildWorktree(projectConfig(worktree.commonRoot), config, hasIndex)
-				: gateAutomaticOperation(config, hasIndex);
-			if (!gate.allowed) {
-				if (gate.reason === "disabled") {
-					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
-					return;
-				}
-				// A child cannot grant consent for its parent session's automatic work.
-				if (isChild) return;
-				const consented = await requestFirstIndexConsent(ctx);
-				if (!consented) {
-					say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
-					return;
-				}
-				// The prompt can stay open for minutes: re-read the config, so a disable written while it was open
-				// also revokes the consent just granted and stops the first index here (consent is per attempt, and
-				// a config that cannot be re-read after consent falls through to the default path with it).
-				const afterConsent = projectConfig(ctx.cwd);
-				if (!afterConsent.enabled) {
-					say(`CodeGraph indexing was disabled for this project (${afterConsent.disabledBy ?? "configuration"}) while consent was pending`, "info");
-					return;
-				}
-				rebuildOnOutdatedEngine = afterConsent.sync.rebuildOnOutdatedEngineWarning;
-				timeoutMs = afterConsent.initialization.timeoutMinutes * 60_000;
-			} else {
-				// No consent needed: the gate already validated this config; reuse it for the rebuild flag and the
-				// timeout the same resolved values imply.
-				rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
-				timeoutMs = config.initialization.timeoutMinutes * 60_000;
-			}
-		} catch {
-			// A failed policy lookup must not authorize automatic indexing.
-			return;
-		}
-	}
+	// The policy gate (src/config-runtime.ts startGatedAutoIndex) runs with the real config files, index probe,
+	// worktree detection and consent prompt; only an allowed start reaches prepareProject.
+	await startGatedAutoIndex({
+		reason,
+		cwd: ctx.cwd,
+		isChild: process.env[CHILD_ENV] === "1",
+		hasUI: ctx.hasUI,
+		config: projectConfig,
+		exists: existsSync,
+		worktreeOf,
+		requestConsent: () => requestFirstIndexConsent(ctx),
+		say,
+		prepare: ({ rebuildOnOutdatedEngine, timeoutMs }) => startPreparation(reason, ctx, say, rebuildOnOutdatedEngine, timeoutMs),
+	});
+}
+
+// The background index preparation and daemon warm-up of an allowed session start.
+function startPreparation(
+	reason: SessionStartReason,
+	ctx: ExtensionContext,
+	say: (text: string, level: "info" | "warning") => void,
+	rebuildOnOutdatedEngine: boolean | undefined,
+	timeoutMs: number | undefined,
+): void {
 	sessionEngineVersion(reason).then((engineVersion) => prepareProject({
 		cwd: ctx.cwd,
 		env: process.env,

@@ -14,6 +14,8 @@ import {
 	resolveConfig,
 	type ResolvedConfig,
 } from "./config.ts";
+import type { SessionStartReason } from "./autoindex.ts";
+import type { WorktreeInfo } from "./worktree.ts";
 
 /**
  * Resolves the effective config for one project by reading the three real files: the global and policy
@@ -52,6 +54,85 @@ export function gateAutomaticOperation(config: ResolvedConfig, hasIndex: boolean
 export function gateChildWorktree(parent: ResolvedConfig, child: ResolvedConfig, hasIndex: boolean): GateDecision {
 	if (!parent.enabled) return { allowed: false, reason: "disabled" };
 	return gateAutomaticOperation(child, hasIndex);
+}
+
+/** The resolved policy values an allowed session start hands to the index preparation. */
+export interface AutoIndexStartOptions {
+	rebuildOnOutdatedEngine: boolean | undefined;
+	timeoutMs: number | undefined;
+}
+
+/** What the extension's session-start index work depends on; the extension passes the real implementations. */
+export interface AutoIndexStartInput {
+	reason: SessionStartReason;
+	cwd: string;
+	/** Whether this process is a subagent child. */
+	isChild: boolean;
+	hasUI: boolean;
+	/** Resolves the effective config of one project root; a throw means the policy could not be read. */
+	config(root: string): ResolvedConfig;
+	exists(path: string): boolean;
+	worktreeOf(cwd: string): WorktreeInfo;
+	/** Asks the user before a first index; true only on an explicit yes. */
+	requestConsent(): Promise<boolean>;
+	say(text: string, level: "info" | "warning"): void;
+	/** Starts the index preparation in the background; called at most once, and only when the policy allows it. */
+	prepare(options: AutoIndexStartOptions): void;
+}
+
+/**
+ * The policy gate of the session-start index work, then the preparation. A child with its own worktree must obey
+ * both its own policy and its main checkout's policy, and cannot grant first-index consent through its own UI. A
+ * /reload skips the gate (the preparation itself skips a reload). True when the preparation was started.
+ */
+export async function startGatedAutoIndex(input: AutoIndexStartInput): Promise<boolean> {
+	const { say } = input;
+	let rebuildOnOutdatedEngine: boolean | undefined;
+	let timeoutMs: number | undefined;
+	if (input.reason !== "reload") {
+		try {
+			const isChild = input.isChild;
+			const worktree = isChild ? input.worktreeOf(input.cwd) : undefined;
+			const config = input.config(input.cwd);
+			const hasIndex = input.exists(join(input.cwd, ".codegraph"));
+			const gate = worktree?.worktree
+				? gateChildWorktree(input.config(worktree.commonRoot), config, hasIndex)
+				: gateAutomaticOperation(config, hasIndex);
+			if (!gate.allowed) {
+				if (gate.reason === "disabled") {
+					say(`CodeGraph indexing is disabled for this project (${config.disabledBy ?? "configuration"})`, "info");
+					return false;
+				}
+				// A child cannot grant consent for its parent session's automatic work.
+				if (isChild) return false;
+				const consented = await input.requestConsent();
+				if (!consented) {
+					say(input.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
+					return false;
+				}
+				// The prompt can stay open for minutes: re-read the config, so a disable written while it was open
+				// also revokes the consent just granted and stops the first index here. Consent is per attempt;
+				// a config that cannot be re-read is withheld by the fail-closed catch below.
+				const afterConsent = input.config(input.cwd);
+				if (!afterConsent.enabled) {
+					say(`CodeGraph indexing was disabled for this project (${afterConsent.disabledBy ?? "configuration"}) while consent was pending`, "info");
+					return false;
+				}
+				rebuildOnOutdatedEngine = afterConsent.sync.rebuildOnOutdatedEngineWarning;
+				timeoutMs = afterConsent.initialization.timeoutMinutes * 60_000;
+			} else {
+				// No consent needed: the gate already validated this config; reuse it for the rebuild flag and the
+				// timeout the same resolved values imply.
+				rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
+				timeoutMs = config.initialization.timeoutMinutes * 60_000;
+			}
+		} catch {
+			// A failed policy lookup must not authorize automatic indexing.
+			return false;
+		}
+	}
+	input.prepare({ rebuildOnOutdatedEngine, timeoutMs });
+	return true;
 }
 
 /** What persisting the local preference did, and the effective config afterwards. */
