@@ -70,6 +70,7 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 	// worktrees in session_start is gated per root through seedSessionWorktrees). The gate runs before the engine
 	// version probe, so a disabled or consent-withheld project spawns nothing.
 	let rebuildOnOutdatedEngine: boolean | undefined;
+	let timeoutMs: number | undefined;
 	if (reason !== "reload" && process.env[CHILD_ENV] !== "1") {
 		try {
 			const config = projectConfig(ctx.cwd);
@@ -85,8 +86,22 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 					say(ctx.hasUI ? "CodeGraph first index skipped: consent was not given" : "CodeGraph first index skipped: consent requires an interactive session", "info");
 					return;
 				}
+				// The prompt can stay open for minutes: re-read the config, so a disable written while it was open
+				// also revokes the consent just granted and stops the first index here (consent is per attempt, and
+				// a config that cannot be re-read after consent falls through to the default path with it).
+				const afterConsent = projectConfig(ctx.cwd);
+				if (!afterConsent.enabled) {
+					say(`CodeGraph indexing was disabled for this project (${afterConsent.disabledBy ?? "configuration"}) while consent was pending`, "info");
+					return;
+				}
+				rebuildOnOutdatedEngine = afterConsent.sync.rebuildOnOutdatedEngineWarning;
+				timeoutMs = afterConsent.initialization.timeoutMinutes * 60_000;
+			} else {
+				// No consent needed: the gate already validated this config; reuse it for the rebuild flag and the
+				// timeout the same resolved values imply.
+				rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
+				timeoutMs = config.initialization.timeoutMinutes * 60_000;
 			}
-			rebuildOnOutdatedEngine = config.sync.rebuildOnOutdatedEngineWarning;
 		} catch {
 			// A gate that cannot be evaluated must never break startup: fall through to the default path.
 		}
@@ -104,6 +119,7 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 		sync: realSyncLock,
 		staleEngine: codegraphIndexStale,
 		rebuildOnOutdatedEngine,
+		timeoutMs,
 		warm: (cwd) => warmUpDaemon(cwd),
 		onStart: (action) => say(
 			action === "init" ? "creating the CodeGraph index of this project..."

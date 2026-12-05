@@ -219,6 +219,12 @@ export interface AutoIndexInput {
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
 	rebuildOnOutdatedEngine?: boolean;
+	/**
+	 * How long an init or full rebuild may run before its process is killed (the resolved
+	 * `initialization.timeoutMinutes` in milliseconds). Absent means the 10-minute default (`INIT_TIMEOUT_MS`),
+	 * which is what the config default resolves to.
+	 */
+	timeoutMs?: number;
 	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
 	staleEngine?(cwd: string): Promise<boolean>;
 }
@@ -343,7 +349,7 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			}
 			announce();
 			// The lock records the pid of the init, so it stays held while that process lives, even after this session.
-			const initialised = await input.run(["init", "-y"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
+			const initialised = await input.run(["init", "-y"], input.cwd, input.timeoutMs ?? INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
 			if (!initialised && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
 				// CodeGraph's own lock still names a live init: another party is building this index, not this session.
 				return { action, ok: true, joined: true };
@@ -416,7 +422,7 @@ export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSp
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
 		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
-		const ok = await input.run(["index", "-q"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => {
+		const ok = await input.run(["index", "-q"], input.cwd, input.timeoutMs ?? INIT_TIMEOUT_MS, (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
 		});
