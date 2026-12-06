@@ -228,12 +228,55 @@ export function preferenceNotice(enabled: boolean, outcome: PersistPreferenceOut
  * The resolved policy values a compaction sync needs, or undefined when the project is disabled (no sync is
  * requested then). The timeout bounds a stale-engine rebuild exactly like an init; a plain sync keeps its own.
  */
-export function compactionSyncPolicy(config: ResolvedConfig): { rebuildOnOutdatedEngine: boolean; timeoutMs: number } | undefined {
+export function compactionSyncPolicy(config: ResolvedConfig): CompactionSyncPolicy | undefined {
 	if (!config.enabled) return undefined;
 	return {
 		rebuildOnOutdatedEngine: config.sync.rebuildOnOutdatedEngineWarning,
 		timeoutMs: config.initialization.timeoutMinutes * 60_000,
 	};
+}
+
+/** The resolved policy values an allowed compaction sync runs with. */
+export interface CompactionSyncPolicy {
+	rebuildOnOutdatedEngine: boolean;
+	timeoutMs: number;
+}
+
+/** What the extension's compaction sync depends on; the extension passes the real implementations. */
+export interface CompactionSyncStartInput {
+	cwd: string;
+	/** Resolves the effective config of one project root; a throw means the policy could not be read. */
+	config(root: string): ResolvedConfig;
+	worktreeOf(cwd: string): WorktreeInfo;
+	/** Requests the background compaction sync; called at most once, and only when the policy allows it. */
+	start(policy: CompactionSyncPolicy): void;
+}
+
+/**
+ * The policy gate of the compaction sync, then the request. In a linked worktree the main checkout's resolved
+ * policy is checked too, exactly as at session start: a disabled or excluded main project withholds the worktree's
+ * sync and stale-engine rebuild even when the worktree's own config enables CodeGraph. An enabled main project
+ * hands the decision to the worktree's own policy, whose rebuild flag and timeout the sync then uses. A failed
+ * policy or worktree lookup starts nothing (fail closed). True when the sync was requested.
+ */
+export function startGatedCompactionSync(input: CompactionSyncStartInput): boolean {
+	let policy: CompactionSyncPolicy | undefined;
+	try {
+		const worktree = input.worktreeOf(input.cwd);
+		const config = input.config(input.cwd);
+		// A compaction only ever syncs an existing index, so no first-index consent applies here.
+		const gate = worktree.worktree
+			? gateChildWorktree(input.config(worktree.commonRoot), config, true)
+			: gateAutomaticOperation(config, true);
+		if (!gate.allowed) return false;
+		policy = compactionSyncPolicy(config);
+	} catch {
+		// A failed policy or worktree lookup must not authorize an automatic sync or rebuild.
+		return false;
+	}
+	if (policy === undefined) return false;
+	input.start(policy);
+	return true;
 }
 
 /** The English status report shown by `/codegraph status`. */

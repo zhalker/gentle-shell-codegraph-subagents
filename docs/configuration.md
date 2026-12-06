@@ -115,6 +115,11 @@ project prevents automatic index/seed in every worktree regardless of the worktr
 parent hands the decision to the worktree. Background seeding and child sessions withhold a first index when
 consent is required (`needs-consent`); a parent session can request explicit consent for its own worktree.
 
+The compaction sync of an already-indexed worktree follows the same inheritance: a disabled or excluded main
+project starts no sync and no stale-engine rebuild in the worktree, even when the worktree's own config enables
+CodeGraph. Under an enabled main project the worktree's own policy decides, and its rebuild flag and timeout are
+the ones used. A config or worktree lookup that fails starts nothing (fail closed).
+
 ## File locations
 
 - Global: `<configHome>/codegraph-subagents.json`
@@ -127,8 +132,8 @@ These paths are exported by `src/config.ts` (`defaultConfigPaths`, `localConfigP
 
 ## Scope and limitations
 
-The extension applies the policy to startup, compaction, prefetch and worktree seeding. A child in its own
-linked worktree checks both the main checkout's policy and its own before preparing an index; a first index
-requiring consent is withheld in a child session. The policy does not claim control of an independently
+The extension applies the policy to startup, compaction, prefetch and worktree seeding. A session or child in
+a linked worktree checks both the main checkout's policy and its own before preparing an index or requesting a
+compaction sync; a first index requiring consent is withheld in a child session. The policy does not claim control of an independently
 configured CodeGraph MCP server, another tool, or another machine — those writers and readers are outside
 this package's coordination.

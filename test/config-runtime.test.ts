@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	compactionSyncPolicy,
+	startGatedCompactionSync,
+	type CompactionSyncStartInput,
 	gateAutomaticOperation,
 	gateChildWorktree,
 	persistLocalPreference,
@@ -20,6 +22,7 @@ import {
 	type AutoIndexStartOptions,
 } from "../src/config-runtime.ts";
 import { CHILD_ENV, prepareProject, type PrepareResult } from "../src/autoindex.ts";
+import { compactionSync, compactionSyncLock, type CompactionSyncOutcome } from "../src/compaction-sync.ts";
 import { worktreeOf } from "../src/worktree.ts";
 import {
 	GLOBAL_CONFIG_FILENAME,
@@ -727,4 +730,168 @@ test("a /reload skips the policy lookup and hands preparation no policy values, 
 	});
 	assert.equal(started, true);
 	assert.deepEqual(prepared, [{ rebuildOnOutdatedEngine: undefined, timeoutMs: undefined }]);
+});
+
+// --- The compaction sync gate, through the seam extensions/index.ts session_compact calls (S2, S4, S8, S10) ---
+// session_compact hands startGatedCompactionSync the production pieces: `config: projectConfig` (runtimeConfig per
+// root) and `worktreeOf`, and a `start` that runs compactionSync. Here `config` reads real files under a temp config
+// home, the cwd is a real indexed linked worktree, and `start` runs the real compactionSync with a real coordinator
+// in a temp folder and a recording fake CLI, so a withheld compaction is observed as no codegraph process at all.
+
+type CompactionRecord = {
+	started: boolean;
+	policies: { rebuildOnOutdatedEngine: boolean; timeoutMs: number }[];
+	runs: { args: string[]; timeoutMs: number }[];
+	outcomes: CompactionSyncOutcome[];
+};
+
+/** Gives the worktree its own index, as one that was seeded or initialised earlier. */
+function indexWorktree(worktree: string): void {
+	mkdirSync(join(worktree, ".codegraph"));
+	writeFileSync(join(worktree, ".codegraph", "codegraph.db"), "worktree index");
+}
+
+async function compactIn(
+	cwd: string,
+	homeDir: string,
+	t: { after(fn: () => void): void },
+	over: Partial<CompactionSyncStartInput> = {},
+	stale = false,
+): Promise<CompactionRecord> {
+	const record: CompactionRecord = { started: false, policies: [], runs: [], outcomes: [] };
+	const syncDir = temp("pcs-rt-sync-");
+	t.after(() => rmSync(syncDir, { recursive: true, force: true }));
+	const pending: Promise<void>[] = [];
+	record.started = startGatedCompactionSync({
+		cwd,
+		config: (root) => runtimeConfig(root, homeDir),
+		worktreeOf,
+		start: (policy) => {
+			record.policies.push(policy);
+			pending.push(compactionSync({
+				cwd,
+				env: {},
+				exists: existsSync,
+				sync: compactionSyncLock({ dir: syncDir, pollMs: 5, requestWaitMs: 30_000, codegraphBusy: () => false }),
+				run: async (args, _cwd, timeoutMs) => { record.runs.push({ args, timeoutMs }); return true; },
+				staleEngine: async () => stale,
+				rebuildOnOutdatedEngine: policy.rebuildOnOutdatedEngine,
+				timeoutMs: policy.timeoutMs,
+				log: () => {},
+			}).then((result) => { record.outcomes.push(result.outcome); }));
+		},
+		...over,
+	});
+	await Promise.all(pending);
+	return record;
+}
+
+/** The observable effects of a compaction the policy withheld: no sync request, no codegraph process, indexes intact. */
+function assertCompactionWithheld(record: CompactionRecord, repo: string, worktree: string): void {
+	assert.equal(record.started, false);
+	assert.deepEqual(record.policies, [], "compactionSync is never requested");
+	assert.deepEqual(record.runs, [], "no codegraph sync or rebuild is started");
+	assert.deepEqual(record.outcomes, []);
+	assert.equal(readFileSync(seededDb(worktree), "utf8"), "worktree index", "the worktree index is never deleted");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted");
+}
+
+test("a compaction in an indexed worktree starts no sync when the main project is disabled, even if the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	indexWorktree(worktrees[0]!);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktrees[0]!), { enabled: true });
+	assertCompactionWithheld(await compactIn(worktrees[0]!, home.dir, t), repo, worktrees[0]!);
+});
+
+test("a compaction in a stale indexed worktree starts no rebuild when the main project is disabled, even if the worktree enables CodeGraph (S4, S7, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	indexWorktree(worktrees[0]!);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktrees[0]!), { enabled: true });
+	assertCompactionWithheld(await compactIn(worktrees[0]!, home.dir, t, {}, true), repo, worktrees[0]!);
+});
+
+test("a compaction in an indexed worktree starts no sync when the main project is globally excluded, even if the worktree enables CodeGraph (S2, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	indexWorktree(worktrees[0]!);
+	write(home.globalPath(), { codegraph: { excludedProjects: [repo] } });
+	write(localPath(worktrees[0]!), { enabled: true });
+	assertCompactionWithheld(await compactIn(worktrees[0]!, home.dir, t), repo, worktrees[0]!);
+});
+
+test("a compaction in an indexed worktree starts no sync when the main project's config lookup fails", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	indexWorktree(cwd);
+	const record = await compactIn(cwd, home.dir, t, {
+		config: (root) => {
+			if (root !== cwd) throw new Error("policy lookup failed");
+			return runtimeConfig(root, home.dir);
+		},
+	});
+	assertCompactionWithheld(record, repo, cwd);
+});
+
+test("a compaction in an indexed worktree starts no sync when its own config lookup or the worktree detection fails", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	indexWorktree(cwd);
+	const ownFailed = await compactIn(cwd, home.dir, t, {
+		config: (root) => {
+			if (root === cwd) throw new Error("local lookup failed");
+			return runtimeConfig(root, home.dir);
+		},
+	});
+	assertCompactionWithheld(ownFailed, repo, cwd);
+	const detectionFailed = await compactIn(cwd, home.dir, t, { worktreeOf: () => { throw new Error("worktree detection failed"); } });
+	assertCompactionWithheld(detectionFailed, repo, cwd);
+});
+
+test("a compaction in an indexed worktree under an enabled main project syncs it with the worktree's own policy (S3, S10, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	indexWorktree(worktrees[0]!);
+	const plain = await compactIn(worktrees[0]!, home.dir, t);
+	assert.equal(plain.started, true);
+	assert.deepEqual(plain.policies, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.deepEqual(plain.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(plain.outcomes, ["synced"]);
+
+	write(localPath(worktrees[0]!), { initialization: { timeoutMinutes: 3 } });
+	const stale = await compactIn(worktrees[0]!, home.dir, t, {}, true);
+	assert.equal(stale.started, true);
+	assert.deepEqual(stale.policies, [{ rebuildOnOutdatedEngine: true, timeoutMs: 3 * 60_000 }]);
+	assert.deepEqual(stale.runs, [{ args: ["index", "-q"], timeoutMs: 3 * 60_000 }]);
+	assert.deepEqual(stale.outcomes, ["rebuilt"]);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index");
+});
+
+test("a compaction in an indexed worktree starts no sync when the worktree itself is disabled under an enabled main project (S4, S10, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	indexWorktree(worktrees[0]!);
+	write(localPath(worktrees[0]!), { enabled: false });
+	assertCompactionWithheld(await compactIn(worktrees[0]!, home.dir, t), repo, worktrees[0]!);
+});
+
+test("a compaction outside a worktree keeps the project's own gate: a disable starts nothing, an enabled project syncs (S4, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo } = indexedRepoWithWorktrees(0, t);
+	const enabled = await compactIn(repo, home.dir, t);
+	assert.equal(enabled.started, true);
+	assert.deepEqual(enabled.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(enabled.outcomes, ["synced"]);
+
+	write(localPath(repo), { enabled: false });
+	const disabled = await compactIn(repo, home.dir, t);
+	assert.equal(disabled.started, false);
+	assert.deepEqual(disabled.policies, []);
+	assert.deepEqual(disabled.runs, []);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "disabling never deletes the index");
 });

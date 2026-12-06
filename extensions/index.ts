@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
-import { compactionSyncPolicy, persistLocalPreference, preferenceNotice, runtimeConfig, startGatedAutoIndex, statusLines } from "../src/config-runtime.ts";
+import { persistLocalPreference, preferenceNotice, runtimeConfig, startGatedAutoIndex, startGatedCompactionSync, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
 import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
@@ -173,23 +173,29 @@ export default function (pi: ExtensionAPI) {
 		firstPromptSeen = false;
 		// A long session's index is only as fresh as its last sync, so a compaction asks for one in the
 		// background: never an init, never a notification, and its result goes to sync.log. The policy gate
-		// runs first, before any process is spawned: a disabled project requests no sync at all. A stale-engine
-		// rebuild is bounded by the configured initialization timeout, like an init; a plain sync keeps its own.
-		const policy = compactionSyncPolicy(projectConfig(ctx.cwd));
-		if (policy === undefined) return;
-		void compactionSync({
+		// runs first, before any process is spawned (src/config-runtime.ts startGatedCompactionSync): a disabled
+		// project requests no sync at all, and in a linked worktree a disabled or excluded main checkout withholds the
+		// sync and any rebuild even when the worktree's own config enables CodeGraph; a failed lookup starts nothing.
+		// A stale-engine rebuild is bounded by the configured initialization timeout, like an init; a plain sync keeps
+		// its own.
+		startGatedCompactionSync({
 			cwd: ctx.cwd,
-			env: process.env,
-			exists: existsSync,
-			lock: realInitLock,
-			sync: realSyncLock,
-			run: runCodegraph,
-			staleEngine: codegraphIndexStale,
-			rebuildOnOutdatedEngine: policy.rebuildOnOutdatedEngine,
-			timeoutMs: policy.timeoutMs,
-			engineVersion: () => sessionEngineVersion("startup"),
-			writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
-			log: (entry) => logSync(entry),
+			config: projectConfig,
+			worktreeOf,
+			start: (policy) => void compactionSync({
+				cwd: ctx.cwd,
+				env: process.env,
+				exists: existsSync,
+				lock: realInitLock,
+				sync: realSyncLock,
+				run: runCodegraph,
+				staleEngine: codegraphIndexStale,
+				rebuildOnOutdatedEngine: policy.rebuildOnOutdatedEngine,
+				timeoutMs: policy.timeoutMs,
+				engineVersion: () => sessionEngineVersion("startup"),
+				writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
+				log: (entry) => logSync(entry),
+			}),
 		});
 	});
 
