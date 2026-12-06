@@ -246,6 +246,32 @@ test("S7: a stale-engine warning turns a compaction sync into a coordinated rebu
 	assert.equal(entries[0].outcome, "rebuilt");
 });
 
+test("S8: a stale-engine compaction rebuild obeys the configured initialization timeout", async () => {
+	const calls: { args: string[]; cwd: string; timeoutMs: number }[] = [];
+	const { entries, log } = captured();
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log,
+		timeoutMs: 4 * 60_000,
+		staleEngine: async () => true,
+		run: async (args, cwd, timeoutMs) => { calls.push({ args, cwd, timeoutMs }); return true; },
+	});
+	assert.deepEqual(calls, [{ args: ["index", "-q"], cwd: CWD, timeoutMs: 4 * 60_000 }]);
+	assert.deepEqual(result, { outcome: "rebuilt" });
+	assert.equal(entries[0].outcome, "rebuilt");
+});
+
+test("S8: a configured initialization timeout never changes the compaction's plain sync timeout (preserved)", async () => {
+	const calls: { args: string[]; cwd: string; timeoutMs: number }[] = [];
+	const result = await compactionSync({
+		cwd: CWD, env: {}, exists: has(".codegraph"), sync: direct, log: () => {},
+		timeoutMs: 4 * 60_000,
+		staleEngine: async () => false,
+		run: async (args, cwd, timeoutMs) => { calls.push({ args, cwd, timeoutMs }); return true; },
+	});
+	assert.deepEqual(calls, [{ args: ["sync", "-q"], cwd: CWD, timeoutMs: SYNC_TIMEOUT_MS }]);
+	assert.deepEqual(result, { outcome: "synced" });
+});
+
 test("S7: compaction records the engine version only after a successful rebuild", async () => {
 	for (const ok of [true, false]) {
 		const markers: string[] = [];

@@ -8,9 +8,11 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	compactionSyncPolicy,
 	gateAutomaticOperation,
 	gateChildWorktree,
 	persistLocalPreference,
+	preferenceNotice,
 	runtimeConfig,
 	startGatedAutoIndex,
 	statusLines,
@@ -218,6 +220,65 @@ test("persistLocalPreference disable is never overridden by a managed policy", (
 	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, "policy");
 });
 
+test("persistLocalPreference disable reports when a managed policy enabled:true still wins (S5, S9)", (t) => {
+	const home = tempConfigHome(t);
+	const project = temp("pcs-rt-proj-");
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	write(home.policyPath(), { codegraph: { enabled: true } });
+	const result = persistLocalPreference(project, home.dir, false);
+	assert.equal(result.status, "written");
+	assert.equal((result as { policyWins: boolean }).policyWins, true);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.enabled, true);
+	assert.equal((result as { resolved: ResolvedConfig }).resolved.disabledBy, undefined);
+	// The local preference is still recorded, but the policy keeps the project enabled.
+	assert.equal(JSON.parse(readFileSync(localPath(project), "utf8")).enabled, false);
+	assert.deepEqual(preferenceNotice(false, result), {
+		text: "gentle-shell-codegraph-subagents: saved `enabled: false` locally, but a managed policy still enables CodeGraph for this project.",
+		level: "warning",
+	});
+});
+
+test("preferenceNotice keeps the /codegraph enable and disable messages of every other case (S5, preserved)", (t) => {
+	const home = tempConfigHome(t);
+	const project = temp("pcs-rt-proj-");
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	assert.deepEqual(preferenceNotice(true, persistLocalPreference(project, home.dir, true)), {
+		text: "gentle-shell-codegraph-subagents: CodeGraph indexing enabled for this project.",
+		level: "info",
+	});
+	assert.deepEqual(preferenceNotice(false, persistLocalPreference(project, home.dir, false)), {
+		text: "gentle-shell-codegraph-subagents: CodeGraph indexing disabled for this project.",
+		level: "info",
+	});
+	write(home.policyPath(), { codegraph: { enabled: false } });
+	assert.deepEqual(preferenceNotice(true, persistLocalPreference(project, home.dir, true)), {
+		text: "gentle-shell-codegraph-subagents: saved `enabled: true` locally, but a managed policy still disables CodeGraph for this project.",
+		level: "warning",
+	});
+	assert.deepEqual(preferenceNotice(false, persistLocalPreference(project, home.dir, false)), {
+		text: "gentle-shell-codegraph-subagents: CodeGraph indexing disabled for this project.",
+		level: "info",
+	});
+	const failed = { status: "error" as const, localPath: localPath(project), error: "boom", resolved: resolved() };
+	assert.deepEqual(preferenceNotice(false, failed), {
+		text: "gentle-shell-codegraph-subagents: could not save the local preference: boom",
+		level: "error",
+	});
+});
+
+test("compactionSyncPolicy hands the compaction the configured rebuild flag and initialization timeout (S8, S9)", (t) => {
+	const home = tempConfigHome(t);
+	const project = temp("pcs-rt-proj-");
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	// The defaults: rebuild on, the 10-minute init timeout, as before.
+	assert.deepEqual(compactionSyncPolicy(runtimeConfig(project, home.dir)), { rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 });
+	write(home.globalPath(), { codegraph: { initialization: { timeoutMinutes: 4 }, sync: { rebuildOnOutdatedEngineWarning: false } } });
+	assert.deepEqual(compactionSyncPolicy(runtimeConfig(project, home.dir)), { rebuildOnOutdatedEngine: false, timeoutMs: 4 * 60_000 });
+	// A disabled project requests no compaction sync at all.
+	write(localPath(project), { enabled: false });
+	assert.equal(compactionSyncPolicy(runtimeConfig(project, home.dir)), undefined);
+});
+
 test("persistLocalPreference refuses to clobber a malformed local file", () => {
 	const home = configHome();
 	const project = temp("pcs-rt-proj-");
@@ -407,13 +468,22 @@ type StartRecord = {
 	results: PrepareResult[];
 };
 
-async function startAsChild(cwd: string, homeDir: string, over: Partial<AutoIndexStartInput> = {}): Promise<StartRecord> {
+function startAsChild(cwd: string, homeDir: string, over: Partial<AutoIndexStartInput> = {}): Promise<StartRecord> {
+	return startSession(cwd, homeDir, true, over);
+}
+
+/** A normal (non-child) session start: prepareProject runs without the child marker, as the parent session's. */
+function startAsParent(cwd: string, homeDir: string, over: Partial<AutoIndexStartInput> = {}): Promise<StartRecord> {
+	return startSession(cwd, homeDir, false, over);
+}
+
+async function startSession(cwd: string, homeDir: string, isChild: boolean, over: Partial<AutoIndexStartInput>): Promise<StartRecord> {
 	const record: StartRecord = { started: false, prepared: [], consentAsked: 0, said: [], runs: [], results: [] };
 	const pending: Promise<void>[] = [];
 	record.started = await startGatedAutoIndex({
 		reason: "startup",
 		cwd,
-		isChild: true,
+		isChild,
 		// A UI is present: the child must still never treat it as first-index consent.
 		hasUI: true,
 		config: (root) => runtimeConfig(root, homeDir),
@@ -425,7 +495,7 @@ async function startAsChild(cwd: string, homeDir: string, over: Partial<AutoInde
 			record.prepared.push(options);
 			pending.push(prepareProject({
 				cwd,
-				env: { [CHILD_ENV]: "1" },
+				env: isChild ? { [CHILD_ENV]: "1" } : {},
 				reason: "startup",
 				exists: existsSync,
 				sourceBusy: () => false,
@@ -549,6 +619,96 @@ test("the parent session still asks before a first index and prepares with the c
 	assert.equal(asked, 2);
 	assert.equal(prepared.length, 1, "a declined consent prepares nothing");
 	assert.deepEqual(said, ["CodeGraph first index skipped: consent was not given"]);
+});
+
+// --- A normal (non-child) session started inside an unindexed linked worktree (S4, S10 parent inheritance) ---
+
+/** The observable effects of a parent-session start the main checkout's policy withheld. */
+function assertParentWithheld(record: StartRecord, repo: string, worktree: string): void {
+	assert.equal(record.started, false);
+	assert.deepEqual(record.prepared, [], "prepareProject is never called");
+	assert.equal(record.consentAsked, 0, "a disabled main project is never asked about");
+	assert.deepEqual(record.runs, [], "no codegraph process is started");
+	assert.equal(existsSync(join(worktree, ".codegraph")), false, "the main index is not seeded into the worktree");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted");
+}
+
+test("a session in an unindexed worktree is withheld when the main project is disabled, even if the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktrees[0]!), { enabled: true });
+	const record = await startAsParent(worktrees[0]!, home.dir);
+	assertParentWithheld(record, repo, worktrees[0]!);
+	assert.deepEqual(record.said, ["CodeGraph indexing is disabled for this project (configuration)"]);
+});
+
+test("a session in an unindexed worktree is withheld when the main project is globally excluded (S2, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { excludedProjects: [repo] } });
+	const record = await startAsParent(worktrees[0]!, home.dir);
+	assertParentWithheld(record, repo, worktrees[0]!);
+	assert.deepEqual(record.said, ["CodeGraph indexing is disabled for this project (configuration)"]);
+});
+
+test("a session in an unindexed worktree does no work when the main project's config lookup fails", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	const record = await startAsParent(cwd, home.dir, {
+		config: (root) => {
+			if (root !== cwd) throw new Error("policy lookup failed");
+			return runtimeConfig(root, home.dir);
+		},
+	});
+	assertParentWithheld(record, repo, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("a session in an unindexed worktree under an enabled main project seeds it with no config files, as before (S3, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const record = await startAsParent(worktrees[0]!, home.dir);
+	assert.equal(record.started, true);
+	assert.deepEqual(record.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.equal(record.consentAsked, 0);
+	assert.deepEqual(record.said, []);
+	assert.deepEqual(record.runs, [["sync", "-q"]]);
+	assert.deepEqual(record.results.map((r) => r.index), [{ action: "seed", ok: true }]);
+	assert.equal(readFileSync(seededDb(worktrees[0]!), "utf8"), "main index");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index");
+});
+
+test("a session in an unindexed worktree under an enabled main project still asks before the first index (S8, preserved consent)", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { initialization: { askBeforeFirstIndex: true, timeoutMinutes: 4 } } });
+	const declined = await startAsParent(worktrees[0]!, home.dir, { requestConsent: async () => false });
+	assert.equal(declined.started, false);
+	assert.deepEqual(declined.prepared, []);
+	assert.deepEqual(declined.said, ["CodeGraph first index skipped: consent was not given"]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+
+	const accepted = await startAsParent(worktrees[0]!, home.dir);
+	assert.equal(accepted.consentAsked, 1);
+	assert.equal(accepted.started, true);
+	assert.deepEqual(accepted.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 4 * 60_000 }]);
+	assert.deepEqual(accepted.results.map((r) => r.index), [{ action: "seed", ok: true }]);
+});
+
+test("a main-project disable written while the worktree's consent prompt is open revokes that consent (S5, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	write(home.globalPath(), { codegraph: { initialization: { askBeforeFirstIndex: true } } });
+	const record = await startAsParent(worktrees[0]!, home.dir, {
+		requestConsent: async () => { write(localPath(repo), { enabled: false }); return true; },
+	});
+	assert.equal(record.started, false);
+	assert.deepEqual(record.prepared, []);
+	assert.deepEqual(record.runs, []);
+	assert.deepEqual(record.said, ["CodeGraph indexing was disabled for this project (configuration) while consent was pending"]);
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
 });
 
 test("a /reload skips the policy lookup and hands preparation no policy values, as before (preserved)", async () => {

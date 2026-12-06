@@ -32,7 +32,7 @@ A project's local file can be as small as `{ "enabled": false }`.
 | `codegraph.enabled` | Whether automatic indexing may run at all | `true` |
 | `codegraph.excludedProjects` | Project paths where CodeGraph must not be used, even without an index | `[]` |
 | `codegraph.initialization.askBeforeFirstIndex` | Ask the user before the first index of a project | `false` |
-| `codegraph.initialization.timeoutMinutes` | How long an initialization may run before it is considered stuck | `10` |
+| `codegraph.initialization.timeoutMinutes` | How long an initialization, or a full rebuild (startup or compaction), may run before it is considered stuck; a plain sync keeps its own two-minute timeout | `10` |
 | `codegraph.sync.rebuildOnOutdatedEngineWarning` | Rebuild after the stale-engine warning instead of syncing | `true` |
 
 The defaults are exactly the current behavior: enabled, no exclusions, no prompt, ten-minute timeout. The
@@ -100,8 +100,13 @@ nothing starts (fail closed). A sync of an already-indexed project never asks, w
   number of excluded projects, whether the first index asks first, the timeout and the rebuild flag, plus any
   advisory errors.
 
-A local `enable` will not be able to override a managed policy: when the policy still disables the project,
-the command will save the preference but report that the policy wins rather than claiming success.
+Neither command can override a managed policy: when the policy still disables the project after an `enable`
+(policy `enabled: false`, a policy exclusion or an unreadable policy), or still enables it after a `disable`
+(policy `enabled: true`), the command saves the preference but reports that the policy wins rather than
+claiming success:
+
+- ``saved `enabled: true` locally, but a managed policy still disables CodeGraph for this project.``
+- ``saved `enabled: false` locally, but a managed policy still enables CodeGraph for this project.``
 
 ## Worktrees
 

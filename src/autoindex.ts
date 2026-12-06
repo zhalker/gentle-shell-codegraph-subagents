@@ -388,6 +388,9 @@ function defaultCopySeed(from: string, to: string): boolean {
 /** What one coordinated sync attempt needs: the project, the package's index lock and the way to run the CLI. */
 export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run">;
 
+/** What one coordinated rebuild attempt needs: a sync attempt's input plus the init/rebuild timeout (absent: `INIT_TIMEOUT_MS`). */
+export type RebuildAttemptInput = SyncAttemptInput & Pick<AutoIndexInput, "timeoutMs">;
+
 /**
  * One sync attempt under the coordination. It takes the package's index lock for the whole run, so an init can
  * never begin in the middle of a sync: the lock is taken, not merely observed, which is what closes the window
@@ -416,7 +419,7 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
  * lock, because a rebuild rewrites the whole index like an init, so the explorer's prefetch is skipped during it.
  * `onRun`, when given, fires after the lock is taken and before the command, only when this attempt really runs.
  */
-export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
+export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
 	const attempt = input.lock?.acquire(input.cwd);
 	if (attempt?.status === "busy") return { ran: false };
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};

@@ -308,6 +308,72 @@ test("a seed holding the source lock still copies, and an external codegraph wri
 	assert.deepEqual(blocked.skipped, [{ worktree: repo, reason: "the session's own index is missing or being written" }], JSON.stringify(blocked.skipped));
 });
 
+// --- Per-root index policy: consent belongs to the destination worktree, the parent only gates disable/error (S8, S10) ---
+
+type SeedPolicy = { enabled: boolean; disabledBy?: string; errors: string[]; initialization: { askBeforeFirstIndex: boolean } };
+const policy = (over: Partial<SeedPolicy> = {}): SeedPolicy => ({ enabled: true, errors: [], initialization: { askBeforeFirstIndex: false }, ...over });
+const asking = (over: Partial<SeedPolicy> = {}): SeedPolicy => policy({ ...over, initialization: { askBeforeFirstIndex: true } });
+const slashed = (path: string): string => path.replaceAll("\\", "/");
+const withheldBy = (wt: string, reason: string) => ({ worktree: slashed(wt), reason: `the index policy withholds automatic seeding: ${reason}` });
+
+/** Seeds the repo's worktrees with one policy for the indexed parent and one for the destination worktree. */
+async function seedWithPolicies(parent: SeedPolicy | (() => SeedPolicy), worktree: SeedPolicy, t: { after(fn: () => void): void }) {
+	const { repo, worktrees, base } = repoWithWorktrees(1);
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "seed");
+	const copies: string[] = [];
+	const result = await seedSessionWorktrees({
+		cwd: repo,
+		exists: existsSync,
+		sourceBusy: () => false,
+		copy: (_from, to) => { copies.push(to); writeFileSync(to, "seed"); return true; },
+		worktreePolicy: (root) => slashed(root) === slashed(repo) ? (typeof parent === "function" ? parent() : parent) : worktree,
+	});
+	return { result, copies, wt: worktrees[0]! };
+}
+
+test("an indexed parent that asks before its first index does not block a destination worktree that does not ask", async (t) => {
+	const { result, copies, wt } = await seedWithPolicies(asking(), policy(), t);
+	assert.deepEqual(result.seeded, [join(wt, ".codegraph", "codegraph.db")], JSON.stringify(result.skipped));
+	assert.deepEqual(result.skipped, []);
+	assert.equal(copies.length, 1);
+});
+
+test("a destination worktree that asks before its first index is withheld for consent, whatever the parent says", async (t) => {
+	for (const parent of [policy(), asking()]) {
+		const { result, copies, wt } = await seedWithPolicies(parent, asking(), t);
+		assert.deepEqual(result.seeded, []);
+		assert.deepEqual(result.skipped, [withheldBy(wt, "needs-consent")]);
+		assert.deepEqual(copies, []);
+		assert.equal(existsSync(join(wt, ".codegraph")), false);
+	}
+});
+
+test("a disabled or unreadable parent still withholds a destination worktree that does not ask, asking parent or not", async (t) => {
+	const parents: (SeedPolicy | (() => SeedPolicy))[] = [
+		policy({ enabled: false, disabledBy: "local" }),
+		asking({ enabled: false, disabledBy: "local" }),
+		policy({ errors: ["bad managed policy"] }),
+		asking({ errors: ["bad managed policy"] }),
+		() => { throw new Error("unreadable"); },
+	];
+	for (const parent of parents) {
+		const { result, copies, wt } = await seedWithPolicies(parent, policy(), t);
+		assert.deepEqual(result.seeded, []);
+		assert.deepEqual(result.skipped, [withheldBy(wt, "parent-disabled")]);
+		assert.deepEqual(copies, []);
+		assert.equal(existsSync(join(wt, ".codegraph")), false);
+	}
+});
+
+test("a destination worktree's own disable is still reported as worktree-disabled under an asking parent", async (t) => {
+	const { result, copies, wt } = await seedWithPolicies(asking(), policy({ enabled: false, disabledBy: "local" }), t);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, [withheldBy(wt, "worktree-disabled")]);
+	assert.deepEqual(copies, []);
+});
+
 test("without a source lock, a writer starting after the initial gate prevents copying", async (t) => {
 	const { repo, base } = repoWithWorktrees(1);
 	t.after(() => rmSync(base, { recursive: true, force: true }));

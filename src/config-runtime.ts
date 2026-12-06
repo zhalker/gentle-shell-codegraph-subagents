@@ -81,9 +81,12 @@ export interface AutoIndexStartInput {
 }
 
 /**
- * The policy gate of the session-start index work, then the preparation. A child with its own worktree must obey
- * both its own policy and its main checkout's policy, and cannot grant first-index consent through its own UI. A
- * /reload skips the gate (the preparation itself skips a reload). True when the preparation was started.
+ * The policy gate of the session-start index work, then the preparation. Any session (child or not) started in a
+ * linked worktree must obey both the worktree's own policy and its main checkout's policy: a disabled or excluded
+ * main project withholds the worktree's seed/init even when the worktree's own config enables CodeGraph. A child
+ * cannot grant first-index consent through its own UI; a normal session asks, and a disable of either root written
+ * while the prompt is open revokes that consent. A /reload skips the gate (the preparation itself skips a reload).
+ * True when the preparation was started.
  */
 export async function startGatedAutoIndex(input: AutoIndexStartInput): Promise<boolean> {
 	const { say } = input;
@@ -92,11 +95,12 @@ export async function startGatedAutoIndex(input: AutoIndexStartInput): Promise<b
 	if (input.reason !== "reload") {
 		try {
 			const isChild = input.isChild;
-			const worktree = isChild ? input.worktreeOf(input.cwd) : undefined;
+			const worktree = input.worktreeOf(input.cwd);
+			const mainRoot = worktree.worktree ? worktree.commonRoot : undefined;
 			const config = input.config(input.cwd);
 			const hasIndex = input.exists(join(input.cwd, ".codegraph"));
-			const gate = worktree?.worktree
-				? gateChildWorktree(input.config(worktree.commonRoot), config, hasIndex)
+			const gate = mainRoot !== undefined
+				? gateChildWorktree(input.config(mainRoot), config, hasIndex)
 				: gateAutomaticOperation(config, hasIndex);
 			if (!gate.allowed) {
 				if (gate.reason === "disabled") {
@@ -114,7 +118,8 @@ export async function startGatedAutoIndex(input: AutoIndexStartInput): Promise<b
 				// also revokes the consent just granted and stops the first index here. Consent is per attempt;
 				// a config that cannot be re-read is withheld by the fail-closed catch below.
 				const afterConsent = input.config(input.cwd);
-				if (!afterConsent.enabled) {
+				const mainEnabled = mainRoot === undefined || input.config(mainRoot).enabled;
+				if (!afterConsent.enabled || !mainEnabled) {
 					say(`CodeGraph indexing was disabled for this project (${afterConsent.disabledBy ?? "configuration"}) while consent was pending`, "info");
 					return false;
 				}
@@ -153,9 +158,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * file, or one that is not a JSON object, is never clobbered and is reported as an error. The index itself is
  * never touched: disabling only records the preference, it does not delete `.codegraph/`.
  *
- * A managed policy can never be overridden by a local enable: when the caller asks to enable a project the
- * policy still disables, the preference is recorded but `policyWins` is true so the command can say so
- * instead of silently claiming success. A disable is never overridden (the policy only restricts further).
+ * A managed policy can never be overridden by the local preference: when the caller asks to enable a project
+ * the policy still disables, or to disable a project a policy `enabled: true` still enables, the preference is
+ * recorded but `policyWins` is true so the command can say so instead of silently claiming success. A disable
+ * the policy also disables is not overridden: the project ends up disabled as asked.
  */
 export function persistLocalPreference(projectRoot: string, configHome: string, enabled: boolean): PersistPreferenceOutcome {
 	const localPath = localConfigPath(projectRoot);
@@ -196,8 +202,38 @@ export function persistLocalPreference(projectRoot: string, configHome: string, 
 	}
 
 	const after = runtimeConfig(projectRoot, configHome);
-	const policyWins = enabled && !after.enabled && after.disabledBy === "policy";
+	// Only the managed policy outranks the local `enabled` just written (policy > local), so any mismatch is it.
+	const policyWins = after.enabled !== enabled;
 	return { status: "written", localPath, resolved: after, policyWins };
+}
+
+/**
+ * The notice `/codegraph enable` and `/codegraph disable` show for a persist outcome. When a managed policy
+ * still decides the other way (a policy `enabled: false` against an enable, or a policy `enabled: true` against
+ * a disable), the preference is reported as saved but overridden, never as a silent success.
+ */
+export function preferenceNotice(enabled: boolean, outcome: PersistPreferenceOutcome): { text: string; level: "info" | "warning" | "error" } {
+	const prefix = "gentle-shell-codegraph-subagents: ";
+	if (outcome.status === "error") return { text: `${prefix}could not save the local preference: ${outcome.error}`, level: "error" };
+	if (outcome.policyWins) {
+		return {
+			text: `${prefix}saved \`enabled: ${enabled}\` locally, but a managed policy still ${enabled ? "disables" : "enables"} CodeGraph for this project.`,
+			level: "warning",
+		};
+	}
+	return { text: `${prefix}CodeGraph indexing ${enabled ? "enabled" : "disabled"} for this project.`, level: "info" };
+}
+
+/**
+ * The resolved policy values a compaction sync needs, or undefined when the project is disabled (no sync is
+ * requested then). The timeout bounds a stale-engine rebuild exactly like an init; a plain sync keeps its own.
+ */
+export function compactionSyncPolicy(config: ResolvedConfig): { rebuildOnOutdatedEngine: boolean; timeoutMs: number } | undefined {
+	if (!config.enabled) return undefined;
+	return {
+		rebuildOnOutdatedEngine: config.sync.rebuildOnOutdatedEngineWarning,
+		timeoutMs: config.initialization.timeoutMinutes * 60_000,
+	};
 }
 
 /** The English status report shown by `/codegraph status`. */

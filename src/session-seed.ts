@@ -28,10 +28,12 @@ export interface SessionSeedInput {
 	run?(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/**
 	 * Resolves the index policy for one project root (the main checkout on the first call, each worktree root
-	 * after). A root whose resolved config withholds automatic operation (disabled, excluded, or asking before
-	 * the first index) is skipped before any lock, copy or sync: a background seed has no UI to ask, and being
-	 * unable to ask is never consent. Absent means no policy check (the unit tests without config), which keeps
-	 * the previous seed-everything behavior for callers that have not adopted the policy yet.
+	 * after). A disabled, excluded or unreadable parent withholds every worktree; the destination worktree's own
+	 * disable or askBeforeFirstIndex withholds it, before any lock, copy or sync: a background seed has no UI to
+	 * ask, and being unable to ask is never consent. The parent's askBeforeFirstIndex does not apply: the seed
+	 * copies the parent's existing index, so it is never the parent's first index. Absent means no policy check
+	 * (the unit tests without config), which keeps the previous seed-everything behavior for callers that have
+	 * not adopted the policy yet.
 	 */
 	worktreePolicy?(root: string): { enabled: boolean; disabledBy?: string; errors: string[]; initialization: { askBeforeFirstIndex: boolean } };
 	/**
@@ -73,9 +75,11 @@ export async function seedSessionWorktrees(input: SessionSeedInput): Promise<Ses
 		// that cannot be resolved without error (a malformed managed policy, for example): resolveConfig surfaces
 		// read/parse problems in `errors`, and a caller-supplied policy may throw — both withhold the root.
 		type RootPolicy = { allowed: boolean | undefined; reason: string };
-		const decide: (root: string) => RootPolicy = input.worktreePolicy === undefined
+		// Consent is the destination's alone: the parent is already indexed (it is the seed source), so its
+		// askBeforeFirstIndex never asks about this seed; only its disable or config error gates the worktrees.
+		const decide: (root: string, askConsent: boolean) => RootPolicy = input.worktreePolicy === undefined
 			? () => ({ allowed: undefined, reason: "no policy" })
-			: (root) => {
+			: (root, askConsent) => {
 				let config;
 				try {
 					config = input.worktreePolicy!(root);
@@ -84,7 +88,7 @@ export async function seedSessionWorktrees(input: SessionSeedInput): Promise<Ses
 				}
 				if (config.errors.length > 0) return { allowed: false, reason: `config error: ${config.errors[0]}` };
 				if (!config.enabled) return { allowed: false, reason: config.disabledBy ?? "configuration" };
-				if (config.initialization.askBeforeFirstIndex) return { allowed: false, reason: "needs-consent" };
+				if (askConsent && config.initialization.askBeforeFirstIndex) return { allowed: false, reason: "needs-consent" };
 				return { allowed: true, reason: "allowed" };
 			};
 		const reported = (disallowed: { reason: string }): string =>
@@ -98,9 +102,9 @@ export async function seedSessionWorktrees(input: SessionSeedInput): Promise<Ses
 				if (!wt.worktree) continue;
 				// Per-root policy first: a withheld root is skipped without touching the main index's source lock.
 				// The parent's disable yields `parent-disabled`, the worktree's own disable `worktree-disabled`.
-				const parentPolicy = decide(wt.commonRoot);
+				const parentPolicy = decide(wt.commonRoot, false);
 				if (parentPolicy.allowed === false) { result.skipped.push({ worktree: root, reason: `the index policy withholds automatic seeding: ${reported(parentPolicy)}` }); continue; }
-				const ownPolicy = decide(root);
+				const ownPolicy = decide(root, true);
 				if (ownPolicy.allowed === false) { result.skipped.push({ worktree: root, reason: `the index policy withholds automatic seeding: ${reported(ownPolicy).replace("parent-disabled", "worktree-disabled")}` }); continue; }
 				if (input.exists(join(root, ".codegraph"))) { result.skipped.push({ worktree: root, reason: "already has an index" }); continue; }
 				// One index writer per worktree at a time: the copy plus its sync hold the package's lock, exactly as

@@ -359,6 +359,11 @@ export interface CompactionSyncInput {
 	log(entry: { cwd: string; outcome: CompactionSyncOutcome; ms: number }): void;
 	/** Whether CodeGraph's stale-engine warning turns the request into a full rebuild; enabled unless set to false. */
 	rebuildOnOutdatedEngine?: boolean;
+	/**
+	 * How long a stale-engine rebuild may run before it is killed (the resolved `initialization.timeoutMinutes` in
+	 * milliseconds); absent means `INIT_TIMEOUT_MS`. A plain sync always keeps `SYNC_TIMEOUT_MS`.
+	 */
+	timeoutMs?: number;
 	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
 	staleEngine?(cwd: string): Promise<boolean>;
 	/** The engine used for a successful rebuild, and its marker writer. */

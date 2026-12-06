@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
-import { persistLocalPreference, runtimeConfig, startGatedAutoIndex, statusLines } from "../src/config-runtime.ts";
+import { compactionSyncPolicy, persistLocalPreference, preferenceNotice, runtimeConfig, startGatedAutoIndex, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
 import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
@@ -65,7 +65,9 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 		if (ctx.hasUI) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${text}`, level);
 	};
 	// The policy gate (src/config-runtime.ts startGatedAutoIndex) runs with the real config files, index probe,
-	// worktree detection and consent prompt; only an allowed start reaches prepareProject.
+	// worktree detection and consent prompt; only an allowed start reaches prepareProject. In a linked worktree the
+	// main checkout's resolved policy is checked too, for this session as for a child: a disabled or excluded main
+	// project withholds the worktree's seed/init even when the worktree's own config enables CodeGraph.
 	await startGatedAutoIndex({
 		reason,
 		cwd: ctx.cwd,
@@ -171,9 +173,10 @@ export default function (pi: ExtensionAPI) {
 		firstPromptSeen = false;
 		// A long session's index is only as fresh as its last sync, so a compaction asks for one in the
 		// background: never an init, never a notification, and its result goes to sync.log. The policy gate
-		// runs first, before any process is spawned: a disabled project requests no sync at all.
-		const config = projectConfig(ctx.cwd);
-		if (!config.enabled) return;
+		// runs first, before any process is spawned: a disabled project requests no sync at all. A stale-engine
+		// rebuild is bounded by the configured initialization timeout, like an init; a plain sync keeps its own.
+		const policy = compactionSyncPolicy(projectConfig(ctx.cwd));
+		if (policy === undefined) return;
 		void compactionSync({
 			cwd: ctx.cwd,
 			env: process.env,
@@ -182,7 +185,8 @@ export default function (pi: ExtensionAPI) {
 			sync: realSyncLock,
 			run: runCodegraph,
 			staleEngine: codegraphIndexStale,
-			rebuildOnOutdatedEngine: config.sync.rebuildOnOutdatedEngineWarning,
+			rebuildOnOutdatedEngine: policy.rebuildOnOutdatedEngine,
+			timeoutMs: policy.timeoutMs,
 			engineVersion: () => sessionEngineVersion("startup"),
 			writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
 			log: (entry) => logSync(entry),
@@ -317,8 +321,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// The /codegraph command reads and writes only the project's local preference file (and reads the global
-	// and policy files for status and the override check). Disabling never deletes the index, and enabling a
-	// project a managed policy still disables is reported as overridden, never as a silent success.
+	// and policy files for status and the override check). Disabling never deletes the index, and a preference a
+	// managed policy still overrides (enable against `enabled: false`, disable against `enabled: true`) is
+	// reported as overridden, never as a silent success.
 	pi.registerCommand("codegraph", {
 		description: "Manage CodeGraph indexing for this project (enable, disable, status)",
 		getArgumentCompletions: (prefix) => {
@@ -335,16 +340,8 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (subcommand === "enable" || subcommand === "disable") {
 				const enabled = subcommand === "enable";
-				const result = persistLocalPreference(ctx.cwd, configHome, enabled);
-				if (result.status === "error") {
-					ctx.ui.notify(`gentle-shell-codegraph-subagents: could not save the local preference: ${result.error}`, "error");
-					return;
-				}
-				if (result.policyWins) {
-					ctx.ui.notify("gentle-shell-codegraph-subagents: saved `enabled: true` locally, but a managed policy still disables CodeGraph for this project.", "warning");
-				} else {
-					ctx.ui.notify(`gentle-shell-codegraph-subagents: CodeGraph indexing ${enabled ? "enabled" : "disabled"} for this project.`, "info");
-				}
+				const notice = preferenceNotice(enabled, persistLocalPreference(ctx.cwd, configHome, enabled));
+				ctx.ui.notify(notice.text, notice.level);
 				return;
 			}
 			ctx.ui.notify("gentle-shell-codegraph-subagents: usage: /codegraph enable | disable | status", "warning");
