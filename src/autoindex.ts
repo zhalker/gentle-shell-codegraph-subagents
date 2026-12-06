@@ -444,6 +444,11 @@ export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: Syn
 
 /** How long a killed init may take to be gone before the timeout is reported anyway. */
 const KILL_WAIT_MS = 10_000;
+/**
+ * The longest delay one Node timer holds (2^31-1 ms, about 24.8 days, i.e. 35791 whole minutes). A longer delay
+ * is not honored: Node warns (TimeoutOverflowWarning) and fires it after 1 ms, which would kill the writer at once.
+ */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * Runs the codegraph CLI with fixed arguments for the project in `cwd`. It runs from
@@ -482,11 +487,20 @@ export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onS
 		if (child.pid !== undefined) {
 			try { onSpawn?.(child.pid, { proxy: shelled }); } catch { /* recording the pid is never worth failing the init */ }
 		}
-		timer = setTimeout(() => {
+		const expire = () => {
 			killTree(child.pid, child);
 			// A killed init may still be closing; the lock lookup waits for it, up to a point.
 			grace = setTimeout(() => finish(false), KILL_WAIT_MS);
-		}, timeoutMs);
+		};
+		// A configured timeout longer than one timer can hold is waited out in steps of the longest one, so any
+		// accepted `timeoutMinutes` is honored as written instead of firing after 1 ms. `finish` clears whichever
+		// step is pending, so a finished writer stops the chain.
+		const arm = (remaining: number) => {
+			timer = remaining > MAX_TIMER_MS
+				? setTimeout(() => arm(remaining - MAX_TIMER_MS), MAX_TIMER_MS)
+				: setTimeout(expire, remaining);
+		};
+		arm(timeoutMs);
 		child.on("error", () => finish(false));
 		child.on("close", (code) => finish(code === 0));
 	});

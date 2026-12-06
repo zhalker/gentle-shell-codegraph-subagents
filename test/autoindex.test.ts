@@ -1,4 +1,4 @@
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -271,6 +271,73 @@ test("S18: a timed-out runCodegraph resolves only once the killed process is gon
 		assert.throws(() => process.kill(pid, 0), `the killed init (pid ${pid}) is gone`);
 	} finally {
 		process.env.PATH = oldPath;
+	}
+});
+
+/**
+ * Runs a fake `codegraph` that exits 0 after `runForMs`, under `runCodegraph` with `timeoutMs`, and returns the
+ * outcome plus any TimeoutOverflowWarning Node emitted meanwhile (a delay above 2^31-1 ms fires after 1 ms).
+ */
+async function runFakeWithTimeout(timeoutMs: number, runForMs: number): Promise<{ ok: boolean; overflow: string[] }> {
+	const dir = mkdtempSync(join(tmpdir(), "pcs-long-timeout-"));
+	writeFileSync(join(dir, "fake.js"), `setTimeout(() => process.exit(0), ${runForMs});\n`);
+	writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+	const oldPath = process.env.PATH ?? "";
+	process.env.PATH = `${dir};${oldPath}`;
+	const overflow: string[] = [];
+	const onWarning = (warning: Error) => { if (warning.name === "TimeoutOverflowWarning") overflow.push(warning.message); };
+	process.on("warning", onWarning);
+	try {
+		const ok = await runCodegraph(["init", "-y"], dir, timeoutMs);
+		// Warnings are emitted on the next tick: let them arrive before the listener goes.
+		await new Promise((resolve) => setImmediate(resolve));
+		return { ok, overflow };
+	} finally {
+		process.off("warning", onWarning);
+		process.env.PATH = oldPath;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("T2: a configured init timeout of 35792 minutes, above Node's single-timer limit, does not kill the init after 1 ms", async () => {
+	const result = await runFakeWithTimeout(35_792 * 60_000, 1_500);
+	assert.deepEqual(result, { ok: true, overflow: [] });
+});
+
+test("T2: accepted timeouts at and far beyond Node's single-timer limit (35791 minutes and up) let a finishing init succeed", async () => {
+	for (const minutes of [35_791, 100_000, 525_600]) {
+		const result = await runFakeWithTimeout(minutes * 60_000, 300);
+		assert.deepEqual(result, { ok: true, overflow: [] }, `timeoutMinutes=${minutes}`);
+	}
+});
+
+/** Node's longest single timer delay; the mocked clock moves in steps no longer than this, like real time does. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+test("T2: a long configured timeout expires exactly at its deadline, not before (35791, 35792 and 525600 minutes, mocked clock)", { timeout: 60_000 }, async () => {
+	// The chain is exercised with a long but reasonable timeout (15 steps for 525600 minutes); the validation
+	// maximum (150119987578 minutes, over four million steps) is pinned by the config tests instead.
+	for (const minutes of [35_791, 35_792, 525_600]) {
+		const timeoutMs = minutes * 60_000;
+		const dir = mkdtempSync(join(tmpdir(), "pcs-deadline-"));
+		writeFileSync(join(dir, "fake.js"), "setTimeout(() => {}, 120000);\n");
+		writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+		const oldPath = process.env.PATH ?? "";
+		process.env.PATH = `${dir};${oldPath}`;
+		mock.timers.enable({ apis: ["setTimeout"] });
+		try {
+			let outcome: boolean | undefined;
+			const run = runCodegraph(["init", "-y"], dir, timeoutMs).then((ok) => { outcome = ok; return ok; });
+			for (let left = timeoutMs - 1; left > 0; left -= Math.min(left, MAX_TIMER_MS)) mock.timers.tick(Math.min(left, MAX_TIMER_MS));
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(outcome, undefined, `timeoutMinutes=${minutes}: still running 1 ms before the deadline`);
+			mock.timers.tick(1);
+			assert.equal(await run, false, `timeoutMinutes=${minutes}: killed at the deadline`);
+		} finally {
+			mock.timers.reset();
+			process.env.PATH = oldPath;
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 });
 

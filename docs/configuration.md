@@ -32,7 +32,7 @@ A project's local file can be as small as `{ "enabled": false }`.
 | `codegraph.enabled` | Whether automatic indexing may run at all | `true` |
 | `codegraph.excludedProjects` | Project paths where CodeGraph must not be used, even without an index | `[]` |
 | `codegraph.initialization.askBeforeFirstIndex` | Ask the user before the first index of a project | `false` |
-| `codegraph.initialization.timeoutMinutes` | How long an initialization, or a full rebuild (startup or compaction), may run before it is considered stuck; a plain sync keeps its own two-minute timeout | `10` |
+| `codegraph.initialization.timeoutMinutes` | How long an initialization, or a full rebuild (startup or compaction), may run before it is considered stuck; a plain sync keeps its own two-minute timeout. A positive integer from `1` to `150119987578`, honored as written, including values above 35791 minutes (Node's single-timer limit of about 24.8 days) | `10` |
 | `codegraph.sync.rebuildOnOutdatedEngineWarning` | Rebuild after the stale-engine warning instead of syncing | `true` |
 
 The defaults are exactly the current behavior: enabled, no exclusions, no prompt, ten-minute timeout. The
@@ -74,8 +74,13 @@ Windows, the trailing separator removed, and a mapped drive (`Y:\...`) unified w
 An invalid value is reported and ignored, so a lower layer or the default fills that field — except in the
 managed policy, where any validation error fails closed (see above), because a typo in a mandatory
 restriction must never relax it. `timeoutMinutes`
-must be a positive integer; `enabled`, `askBeforeFirstIndex` and `rebuildOnOutdatedEngineWarning` must be
-booleans; `excludedProjects` must be an array of non-empty strings. Unknown keys are ignored so newer fields
+must be a positive integer no greater than `150119987578`; anything else is reported as
+`codegraph.initialization.timeoutMinutes must be a positive integer no greater than 150119987578, got <value>`.
+The maximum is `floor((Number.MAX_SAFE_INTEGER - 60000) / 60000)`: the largest timeout whose milliseconds, plus
+the init lock's one-minute margin, stay an exact safe integer; a larger value could lose precision or become
+infinite once converted. A timeout longer than one Node timer can
+hold (above 35791 minutes) is waited out in steps instead of expiring after 1 ms. `enabled`,
+`askBeforeFirstIndex` and `rebuildOnOutdatedEngineWarning` must be booleans; `excludedProjects` must be an array of non-empty strings. Unknown keys are ignored so newer fields
 do not break older packages. `readConfigFile` distinguishes a missing file (ENOENT) from a present-but-bad
 one, and the policy layer turns the latter into a fail-closed disable (see above).
 
