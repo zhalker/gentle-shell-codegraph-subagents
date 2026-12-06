@@ -1,11 +1,11 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph } from "../src/autoindex.ts";
-import { realInitLock } from "../src/initlock.ts";
+import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph, runRebuildAttempt, runSyncAttempt } from "../src/autoindex.ts";
+import { LOCK_MAX_AGE_MS, isInitLocked, isInitRunning, realInitLock, tryAcquireInitLock, type InitLock } from "../src/initlock.ts";
 
 type Calls = { args: string[]; cwd: string }[];
 
@@ -592,6 +592,97 @@ test("S7: an init holding the index is joined, not rebuilt over, even when the i
 	});
 	assert.deepEqual(log, ["lock:isHeld"], "an init holding the lock is joined before the stale probe");
 	assert.deepEqual(result, { action: "sync", ok: true, joined: true });
+});
+
+// --- S8: a configured initialization timeout longer than the default keeps one index writer at a time. ---
+
+const LONG_TIMEOUT_MS = 30 * 60_000;
+/** Scratch folders of the S8 tests, removed once the file is done. */
+const s8Scratch: string[] = [];
+after(() => { for (const path of s8Scratch) rmSync(path, { recursive: true, force: true }); });
+
+/** The package's real lock in a scratch folder, read with a clock the test moves: every session of one machine. */
+function clockedLock(): { lock: InitLock; dir: string; project: string; advance(ms: number): void } {
+	const dir = mkdtempSync(join(tmpdir(), "pcs-clock-locks-"));
+	const project = mkdtempSync(join(tmpdir(), "pcs-clock-project-"));
+	s8Scratch.push(dir, project);
+	let now = Date.now();
+	const options = { dir, now: () => now };
+	return {
+		dir,
+		project,
+		advance: (ms) => { now += ms; },
+		lock: {
+			acquire: (p, o) => tryAcquireInitLock(p, options, o?.kind, o?.timeoutMs),
+			isHeld: (p) => isInitLocked(p, options),
+			isInitRunning: (p) => isInitRunning(p, options),
+		},
+	};
+}
+
+test("S8: an init with a longer configured timeout still excludes a second session's init after the default lock limit", async () => {
+	const { lock, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".git") || path.endsWith("package.json");
+	const second: string[] = [];
+	let late: Awaited<ReturnType<typeof autoIndex>> | undefined;
+	const first = await autoIndex({
+		cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS,
+		run: async (args, _cwd, timeoutMs, onSpawn) => {
+			assert.deepEqual([args[0], timeoutMs], ["init", LONG_TIMEOUT_MS]);
+			onSpawn?.(process.pid);
+			// Twelve minutes into a 30-minute init, another session starts in the same project.
+			advance(LOCK_MAX_AGE_MS + 60_000);
+			late = await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, run: async (a) => { second.push(a[0]); return true; } });
+			return true;
+		},
+	});
+	assert.deepEqual(first, { action: "init", ok: true });
+	assert.deepEqual(second, [], "no second writer started while the first init runs");
+	assert.deepEqual(late, { action: "init", ok: true, joined: true });
+	assert.equal(lock.isHeld(project), false, "the first session released the lock");
+});
+
+test("S8: a rebuild with a longer configured timeout still excludes another rebuild and a sync after the default lock limit", async () => {
+	const { lock, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".codegraph");
+	const others: string[] = [];
+	const late: unknown[] = [];
+	const first = await autoIndex({
+		cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS,
+		engineVersion: "2.0.0", readIndexVersion: () => "1.0.0",
+		run: async (args, _cwd, timeoutMs, onSpawn) => {
+			assert.deepEqual([args[0], timeoutMs], ["index", LONG_TIMEOUT_MS]);
+			onSpawn?.(process.pid);
+			advance(LOCK_MAX_AGE_MS + 60_000);
+			const run = async (a: string[]) => { others.push(a[0]); return true; };
+			// A startup reindex of another session, a compaction rebuild and a compaction sync all find the writer.
+			late.push(await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, engineVersion: "2.0.0", readIndexVersion: () => "1.0.0", run }));
+			late.push(await runRebuildAttempt({ cwd: project, lock, run }, () => {}));
+			late.push(await runSyncAttempt({ cwd: project, lock, run }, () => {}));
+			return true;
+		},
+	});
+	assert.deepEqual(first, { action: "reindex", ok: true });
+	assert.deepEqual(others, [], "no second writer started while the first rebuild runs");
+	assert.deepEqual(late, [{ action: "reindex", ok: true, joined: true }, { ran: false }, { ran: false }]);
+	assert.equal(lock.isHeld(project), false);
+});
+
+test("S8: a session whose init process is gone leaves a longer-timeout lock that the next session recovers at once", async () => {
+	const { lock, dir, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".git") || path.endsWith("package.json");
+	// A session took the lock for a 30-minute init in another process that died: neither pid lives any more.
+	const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+	const orphan = lock.acquire(project, { timeoutMs: LONG_TIMEOUT_MS });
+	assert.equal(orphan.status, "acquired");
+	const lockDir = join(dir, readdirSync(dir).filter((entry) => entry.startsWith("pcs-init-"))[0]);
+	const record = JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8"));
+	writeFileSync(join(lockDir, "owner.json"), JSON.stringify({ ...record, pid: dead, initPid: dead }));
+	advance(60_000);
+	const calls: string[] = [];
+	const result = await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS, run: async (a) => { calls.push(a[0]); return true; } });
+	assert.deepEqual(calls, ["init"], "the dead owner's lock was recovered");
+	assert.deepEqual(result, { action: "init", ok: true });
 });
 
 // --- Real CodeGraph CLI: the promises, observed on disk and through the CLI. ---

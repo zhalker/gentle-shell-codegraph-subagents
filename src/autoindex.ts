@@ -339,7 +339,9 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			if (outcome.status === "queued") return { action, ok: true, queued: true };
 			return { action, ok: false, unavailable: true };
 		}
-		const attempt = input.lock?.acquire(input.cwd);
+		// The lock is trusted as long as the init may run: a longer configured timeout must not let it expire mid-init.
+		const initTimeoutMs = input.timeoutMs ?? INIT_TIMEOUT_MS;
+		const attempt = input.lock?.acquire(input.cwd, { timeoutMs: initTimeoutMs });
 		if (attempt?.status === "busy") return { action, ok: true, joined: true };
 		const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 		try {
@@ -349,7 +351,7 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			}
 			announce();
 			// The lock records the pid of the init, so it stays held while that process lives, even after this session.
-			const initialised = await input.run(["init", "-y"], input.cwd, input.timeoutMs ?? INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
+			const initialised = await input.run(["init", "-y"], input.cwd, initTimeoutMs, (pid, options) => adopt(pid, options));
 			if (!initialised && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
 				// CodeGraph's own lock still names a live init: another party is building this index, not this session.
 				return { action, ok: true, joined: true };
@@ -420,12 +422,14 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
  * `onRun`, when given, fires after the lock is taken and before the command, only when this attempt really runs.
  */
 export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
-	const attempt = input.lock?.acquire(input.cwd);
+	// The lock is trusted as long as the rebuild may run: a longer configured timeout must not let it expire mid-run.
+	const rebuildTimeoutMs = input.timeoutMs ?? INIT_TIMEOUT_MS;
+	const attempt = input.lock?.acquire(input.cwd, { timeoutMs: rebuildTimeoutMs });
 	if (attempt?.status === "busy") return { ran: false };
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
 		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
-		const ok = await input.run(["index", "-q"], input.cwd, input.timeoutMs ?? INIT_TIMEOUT_MS, (pid, options) => {
+		const ok = await input.run(["index", "-q"], input.cwd, rebuildTimeoutMs, (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
 		});

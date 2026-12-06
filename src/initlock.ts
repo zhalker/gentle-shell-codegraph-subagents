@@ -19,8 +19,24 @@ import { normalizeRoot } from "./daemonclient.ts";
  * really writes the index, so it is consulted as well.
  */
 
-/** The longest an init is allowed to run (10 minutes) plus a minute: beyond that the lock is not trusted. */
+/**
+ * The longest an init is allowed to run by default (10 minutes) plus a minute: beyond that the lock is not trusted.
+ * A writer with a longer configured timeout records its own, longer limit (see {@link lockMaxAge}).
+ */
 export const LOCK_MAX_AGE_MS = 11 * 60_000;
+/** What a lock outlives its writer's own timeout by: the kill of a timed-out writer and its release. */
+const LOCK_MARGIN_MS = 60_000;
+
+/**
+ * How long a lock taken for a writer allowed to run `timeoutMs` is trusted: that timeout plus the margin, and never
+ * less than {@link LOCK_MAX_AGE_MS}, so a shorter configured timeout keeps the lock exactly as before. Undefined
+ * means the default limit, which is what the record omits: a record of a default writer is unchanged.
+ */
+function lockMaxAge(timeoutMs: number | undefined): number | undefined {
+	if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) return undefined;
+	const age = timeoutMs + LOCK_MARGIN_MS;
+	return age > LOCK_MAX_AGE_MS ? age : undefined;
+}
 /** An empty lock directory this young is an owner about to write its record; older ones were abandoned. */
 const UNWRITTEN_GRACE_MS = 10_000;
 /** Clearing a stale lock takes milliseconds: a takeover guard older than this was left by a session that died. */
@@ -64,8 +80,11 @@ export type LockAttempt =
 
 /** What `autoIndex` needs from a lock; the real one is {@link realInitLock}. */
 export interface InitLock {
-	/** One index writer at a time: an init or a sync, whichever asks first. */
-	acquire(project: string, options?: { kind?: IndexLockKind }): LockAttempt;
+	/**
+	 * One index writer at a time: an init or a sync, whichever asks first. `timeoutMs` is how long the writer may
+	 * run before it is killed (a configured initialization timeout); the lock is trusted that long plus a margin.
+	 */
+	acquire(project: string, options?: { kind?: IndexLockKind; timeoutMs?: number }): LockAttempt;
 	isHeld(project: string): boolean;
 	/** Whether an init (not a sync) is running; the explorer's prefetch is only skipped for an init. */
 	isInitRunning?(project: string): boolean;
@@ -84,6 +103,12 @@ interface Owner {
 	initProxy?: boolean;
 	/** What the holder is doing: creating the index or syncing it. Missing in records written before it existed. */
 	kind?: IndexLockKind;
+	/**
+	 * How long this record is trusted while its processes live, for a writer whose configured timeout is longer than
+	 * the default; missing means {@link LOCK_MAX_AGE_MS}. Every reader honours the holder's own limit, whatever its
+	 * own configuration says.
+	 */
+	maxAgeMs?: number;
 }
 
 function lockPath(project: string, options: LockOptions): string {
@@ -126,7 +151,8 @@ function readOwner(lock: string): Owner | undefined {
 			&& (owner.initPid === undefined || Number.isInteger(owner.initPid))
 			&& (owner.initPidAt === undefined || typeof owner.initPidAt === "number")
 			&& (owner.initProxy === undefined || typeof owner.initProxy === "boolean")
-			&& (owner.kind === undefined || owner.kind === "init" || owner.kind === "sync");
+			&& (owner.kind === undefined || owner.kind === "init" || owner.kind === "sync")
+			&& (owner.maxAgeMs === undefined || (typeof owner.maxAgeMs === "number" && Number.isFinite(owner.maxAgeMs) && owner.maxAgeMs > 0));
 		return valid ? owner : undefined;
 	} catch {
 		return undefined;
@@ -141,7 +167,8 @@ function held(project: string, lock: string, options: LockOptions): boolean {
 	const owner = readOwner(lock);
 	// No readable record: its owner is probably still writing it, unless it has been this way for a while.
 	if (owner === undefined) return now - directory.mtimeMs < UNWRITTEN_GRACE_MS;
-	if (now - owner.startedAt > LOCK_MAX_AGE_MS) return false;
+	// The age limit guards against a reused pid: it ends with the holder's own timeout, never inside a live writer.
+	if (now - owner.startedAt > (owner.maxAgeMs ?? LOCK_MAX_AGE_MS)) return false;
 	const isAlive = options.isAlive ?? processExists;
 	if (isAlive(owner.pid)) return true;
 	if (owner.initPid !== undefined && isAlive(owner.initPid)) return true;
@@ -195,11 +222,14 @@ function clearStale(project: string, lock: string, options: LockOptions, token: 
 
 /**
  * Takes the init lock of `project`. Never throws: when the temp folder cannot be used the session goes on as if
- * it had the lock, which is how it behaved before locks existed.
+ * it had the lock, which is how it behaved before locks existed. `timeoutMs` is how long the writer may run before
+ * it is killed: a timeout longer than the default keeps the lock trusted that long plus a minute, so no other
+ * session takes it over from a writer that is still within its time.
  */
-export function tryAcquireInitLock(project: string, options: LockOptions = {}, kind: IndexLockKind = "init"): LockAttempt {
+export function tryAcquireInitLock(project: string, options: LockOptions = {}, kind: IndexLockKind = "init", timeoutMs?: number): LockAttempt {
 	const lock = lockPath(project, options);
-	const mine: Owner = { pid: process.pid, startedAt: options.now?.() ?? Date.now(), token: randomBytes(8).toString("hex"), kind };
+	const maxAgeMs = lockMaxAge(timeoutMs);
+	const mine: Owner = { pid: process.pid, startedAt: options.now?.() ?? Date.now(), token: randomBytes(8).toString("hex"), kind, ...(maxAgeMs !== undefined ? { maxAgeMs } : {}) };
 	const adopt = (pid: number, adoptOptions: { proxy?: boolean } = {}) => {
 		if (readOwner(lock)?.token !== mine.token) return;
 		mine.initPid = pid;
@@ -255,7 +285,7 @@ export function isInitRunning(project: string, options: LockOptions = {}): boole
 }
 
 export const realInitLock: InitLock = {
-	acquire: (project, options) => tryAcquireInitLock(project, {}, options?.kind),
+	acquire: (project, options) => tryAcquireInitLock(project, {}, options?.kind, options?.timeoutMs),
 	isHeld: (project) => isInitLocked(project),
 	isInitRunning: (project) => isInitRunning(project),
 };
