@@ -72,6 +72,10 @@ export interface AutoIndexStartInput {
 	/** Resolves the effective config of one project root; a throw means the policy could not be read. */
 	config(root: string): ResolvedConfig;
 	exists(path: string): boolean;
+	/**
+	 * Whether `cwd` is a linked worktree. A throw means the main checkout could not be identified (the extension passes
+	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer); the gate then starts nothing.
+	 */
 	worktreeOf(cwd: string): WorktreeInfo;
 	/** Asks the user before a first index; true only on an explicit yes. */
 	requestConsent(): Promise<boolean>;
@@ -247,6 +251,10 @@ export interface CompactionSyncStartInput {
 	cwd: string;
 	/** Resolves the effective config of one project root; a throw means the policy could not be read. */
 	config(root: string): ResolvedConfig;
+	/**
+	 * Whether `cwd` is a linked worktree. A throw means the main checkout could not be identified (the extension passes
+	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer); the gate then starts nothing.
+	 */
 	worktreeOf(cwd: string): WorktreeInfo;
 	/** Requests the background compaction sync; called at most once, and only when the policy allows it. */
 	start(policy: CompactionSyncPolicy): void;

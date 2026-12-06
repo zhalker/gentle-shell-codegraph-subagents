@@ -3,8 +3,8 @@
 // report. Every file lives in a session temp directory: no user-global file is ever written or read.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, symlinkSync, truncateSync, unlinkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -23,7 +23,7 @@ import {
 } from "../src/config-runtime.ts";
 import { CHILD_ENV, prepareProject, type PrepareResult } from "../src/autoindex.ts";
 import { compactionSync, compactionSyncLock, type CompactionSyncOutcome } from "../src/compaction-sync.ts";
-import { worktreeOf } from "../src/worktree.ts";
+import { lookupWorktree } from "../src/worktree.ts";
 import {
 	GLOBAL_CONFIG_FILENAME,
 	LOCAL_CONFIG_FILENAME,
@@ -458,7 +458,7 @@ test("a malformed managed policy fails closed for every worktree, whatever their
 
 // --- The child's own-worktree startup gate, through the seam extensions/index.ts startAutoIndex calls (S4, S8, S10) ---
 // startAutoIndex hands startGatedAutoIndex the production pieces: `config: projectConfig` (runtimeConfig per root),
-// `exists: existsSync`, `worktreeOf`, its consent prompt, and a `prepare` that runs prepareProject. Here `config`
+// `exists: existsSync`, `worktreeOf: lookupWorktree`, its consent prompt, and a `prepare` that runs prepareProject. Here `config`
 // reads real files under a temp config home, the cwd is a real linked worktree, and `prepare` runs the real
 // prepareProject as a subagent child (a real seed copy of the main index) with a recording fake CLI.
 
@@ -491,7 +491,7 @@ async function startSession(cwd: string, homeDir: string, isChild: boolean, over
 		hasUI: true,
 		config: (root) => runtimeConfig(root, homeDir),
 		exists: existsSync,
-		worktreeOf,
+		worktreeOf: lookupWorktree,
 		requestConsent: async () => { record.consentAsked++; return true; },
 		say: (text) => { record.said.push(text); },
 		prepare: (options) => {
@@ -608,7 +608,7 @@ test("the parent session still asks before a first index and prepares with the c
 		hasUI: true,
 		config: (root) => runtimeConfig(root, home.dir),
 		exists: existsSync,
-		worktreeOf,
+		worktreeOf: lookupWorktree,
 		requestConsent: async () => { asked++; return true; },
 		say: (text) => { said.push(text); },
 		prepare: (options) => { prepared.push(options); },
@@ -734,7 +734,7 @@ test("a /reload skips the policy lookup and hands preparation no policy values, 
 
 // --- The compaction sync gate, through the seam extensions/index.ts session_compact calls (S2, S4, S8, S10) ---
 // session_compact hands startGatedCompactionSync the production pieces: `config: projectConfig` (runtimeConfig per
-// root) and `worktreeOf`, and a `start` that runs compactionSync. Here `config` reads real files under a temp config
+// root) and `worktreeOf: lookupWorktree`, and a `start` that runs compactionSync. Here `config` reads real files under a temp config
 // home, the cwd is a real indexed linked worktree, and `start` runs the real compactionSync with a real coordinator
 // in a temp folder and a recording fake CLI, so a withheld compaction is observed as no codegraph process at all.
 
@@ -765,7 +765,7 @@ async function compactIn(
 	record.started = startGatedCompactionSync({
 		cwd,
 		config: (root) => runtimeConfig(root, homeDir),
-		worktreeOf,
+		worktreeOf: lookupWorktree,
 		start: (policy) => {
 			record.policies.push(policy);
 			pending.push(compactionSync({
@@ -894,4 +894,141 @@ test("a compaction outside a worktree keeps the project's own gate: a disable st
 	assert.deepEqual(disabled.policies, []);
 	assert.deepEqual(disabled.runs, []);
 	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "disabling never deletes the index");
+});
+// --- A failed worktree lookup fails both gates closed; a confirmed answer keeps its gate (S4, S10) ---
+// The production gates receive `lookupWorktree`: a `.git` pointer that cannot be read or resolved is a failed lookup,
+// so the main checkout's policy is never skipped by treating a broken worktree as an ordinary project.
+
+/** Replaces a worktree's `.git` pointer with text that is not a gitdir line (in place: git may mark it hidden). */
+function breakPointer(worktree: string): void {
+	const dotGit = join(worktree, ".git");
+	truncateSync(dotGit, 0);
+	writeFileSync(dotGit, "this is not a gitdir pointer\n", { flag: "r+" });
+}
+
+/**
+ * Replaces a worktree's `.git` pointer with a dangling link (a file symlink, or a directory junction where symlinks
+ * need a privilege this user lacks), as when the pointer was a link whose target moved away.
+ */
+function danglePointer(worktree: string): void {
+	const dotGit = join(worktree, ".git");
+	const target = join(worktree, "..", "moved-away", ".git");
+	unlinkSync(dotGit);
+	try {
+		symlinkSync(target, dotGit, "file");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+		symlinkSync(target, dotGit, "junction");
+	}
+}
+
+/** Makes `path` unreadable for this user and returns the undo, or undefined when the platform cannot. */
+function makeUnreadable(path: string): (() => void) | undefined {
+	if (process.platform === "win32") {
+		execFileSync("icacls", [path, "/deny", "*S-1-1-0:(R)"], { stdio: "ignore" });
+		return () => execFileSync("icacls", [path, "/remove:d", "*S-1-1-0"], { stdio: "ignore" });
+	}
+	if (process.getuid?.() === 0) return undefined; // root reads anything: no unreadable file to test with
+	chmodSync(path, 0o000);
+	return () => chmodSync(path, 0o644);
+}
+
+test("a session in a worktree whose .git pointer is malformed does no work, even when the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	breakPointer(cwd);
+	const record = await startAsParent(cwd, home.dir);
+	assertParentWithheld(record, repo, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("a child in a worktree whose .git pointer cannot be read does no work, even when the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	const restore = makeUnreadable(join(cwd, ".git"));
+	if (restore === undefined) { t.skip("cannot make a file unreadable as root"); return; }
+	let record: StartRecord;
+	try { record = await startAsChild(cwd, home.dir); } finally { restore(); } // before the temp tree is removed
+	assertWithheld(record, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("a session in an ordinary repository keeps its own gate through the strict lookup (S3, S4, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo } = indexedRepoWithWorktrees(0, t);
+	const enabled = await startAsParent(repo, home.dir);
+	assert.equal(enabled.started, true);
+	assert.deepEqual(enabled.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.deepEqual(enabled.runs, [["sync", "-q"]]);
+
+	write(localPath(repo), { enabled: false });
+	const disabled = await startAsParent(repo, home.dir);
+	assert.equal(disabled.started, false);
+	assert.deepEqual(disabled.prepared, []);
+	assert.deepEqual(disabled.said, ["CodeGraph indexing is disabled for this project (local)"]);
+});
+
+test("a compaction in an indexed worktree whose .git pointer is malformed starts no sync, even when the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	indexWorktree(cwd);
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	breakPointer(cwd);
+	assertCompactionWithheld(await compactIn(cwd, home.dir, t), repo, cwd);
+});
+
+test("a compaction in an indexed worktree whose .git pointer cannot be read starts no sync or rebuild (S4, S7, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	indexWorktree(cwd);
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	const restore = makeUnreadable(join(cwd, ".git"));
+	if (restore === undefined) { t.skip("cannot make a file unreadable as root"); return; }
+	let record: CompactionRecord;
+	try { record = await compactIn(cwd, home.dir, t, {}, true); } finally { restore(); } // before the temp tree is removed
+	assertCompactionWithheld(record, repo, cwd);
+});
+
+test("a compaction in an indexed project with no .git at all keeps the project's own gate (S4, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const project = temp("pcs-rt-proj-");
+	t.after(() => rmSync(project, { recursive: true, force: true }));
+	indexWorktree(project);
+	const record = await compactIn(project, home.dir, t);
+	assert.equal(record.started, true);
+	assert.deepEqual(record.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(record.outcomes, ["synced"]);
+});
+
+test("a session in a worktree whose .git is a dangling symlink does no work, even when the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	danglePointer(cwd);
+	const record = await startAsParent(cwd, home.dir);
+	assertParentWithheld(record, repo, cwd);
+	assert.deepEqual(record.said, []);
+});
+
+test("a compaction in an indexed worktree whose .git is a dangling symlink starts no sync or rebuild (S4, S7, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktrees } = indexedRepoWithWorktrees(1, t);
+	const cwd = worktrees[0]!;
+	indexWorktree(cwd);
+	write(localPath(repo), { enabled: false });
+	write(localPath(cwd), { enabled: true });
+	danglePointer(cwd);
+	assertCompactionWithheld(await compactIn(cwd, home.dir, t, {}, true), repo, cwd);
 });
