@@ -43,6 +43,8 @@ Every session keeps the project's CodeGraph index current on its own; a linked g
 
 The same decision runs for a subagent child whose `workspace_root` is a worktree: a child never touches the index of the directory it shares with its parent, but an unindexed worktree handed to it gets the seeding or init above, in the background, under the same locks. This is what makes orchestrator-created worktrees usable without opening a session in them: the first child brings its own index up, later ones just use it. On top of that, every parent session seeds its repository's unindexed linked worktrees at startup (one quiet `git worktree list`, then the same seeding decision per worktree), and subscribes to gentle-pi's worktree-registry event (`gentle-pi:session-worktree-changed` on Pi's shared extension bus) so a worktree registered mid-session is seeded the moment it joins, not at the next scan. The subscription is best-effort and defensive — if gentle-pi renames its internal channel, seeding degrades to the startup scan, never breaks the session; the ask to stabilize that channel upstream is drafted in `zh_lia/issues/gentle-shell-worktree-registry-event.md`.
 
+A submodule checkout is its own project rather than a worktree: it follows its own configuration, and a disabled or excluded checkout that encloses it — the superproject, or the main checkout whose linked worktree holds it — withholds it too. The enclosing checkout can only withhold that work, never grant it.
+
 A seeded index costs a copy plus one sync (~65% faster than a full init in the reference probe on this repository) and every worktree's database lives inside that worktree, so removing the worktree removes its index with it.
 
 ## Configuration
