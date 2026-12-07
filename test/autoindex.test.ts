@@ -767,8 +767,10 @@ function project(files: Record<string, string>, git: boolean): string {
 	return dir;
 }
 
-const real = (cwd: string, reason: "startup" | "new" = "startup") =>
-	autoIndex({ cwd, env: {}, reason, exists: existsSync, run: runCodegraph });
+// Without a lock this helper models a session that does no coordination at all; a test that claims to observe two
+// sessions racing must pass `lock: realInitLock`, as the extension does (extensions/index.ts wires realInitLock).
+const real = (cwd: string, reason: "startup" | "new" = "startup", lock?: InitLock) =>
+	autoIndex({ cwd, env: {}, reason, exists: existsSync, run: runCodegraph, ...(lock !== undefined ? { lock } : {}) });
 
 test("S12 real: git + package.json and no index -> init builds .codegraph with a database", { skip: !REAL }, async () => {
 	const dir = project({ "package.json": "{}", "src/a.ts": "export function realInitFn(){return 1}\n" }, true);
@@ -837,10 +839,10 @@ test("S16 real: two sessions starting an init at the same moment both end well a
 		for (let i = 0; i < 40; i++) files[`src/f${i}.ts`] = `export function raceFn${i}(){return ${i}}
 `;
 		const dir = project(files, true);
-		// A hair apart, not at the very same instant: two inits started at the same instant can hang inside CodeGraph itself.
-		const first = real(dir);
-		const second = new Promise((resolve) => setTimeout(resolve, 300)).then(() => real(dir));
-		const results = await Promise.all([first, second]);
+		// The package lock is what makes this deterministic: the atomic acquisition lets one session run the init while
+		// the other joins it. Without it both sessions spawn `codegraph init` on a project that has no index yet, the
+		// loser's CLI can fail, and the join probe below can sample between its exit and the winner's lock file.
+		const results = await Promise.all([real(dir, "startup", realInitLock), real(dir, "startup", realInitLock)]);
 		assert.deepEqual(results.map((result) => result.ok), [true, true], `round ${round}: ${JSON.stringify(results)}`);
 		assert.ok(existsSync(join(dir, ".codegraph", "codegraph.db")));
 		const status = spawnSync("codegraph", ["status"], { cwd: dir, shell: true, encoding: "utf8" }).stdout;
