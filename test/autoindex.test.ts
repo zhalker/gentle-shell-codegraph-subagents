@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph, runRebuildAttempt, runSyncAttempt } from "../src/autoindex.ts";
+import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph, runRebuildAttempt, runSyncAttempt, SYNC_TIMEOUT_MS } from "../src/autoindex.ts";
 import { LOCK_MAX_AGE_MS, isInitLocked, isInitRunning, realInitLock, tryAcquireInitLock, type InitLock } from "../src/initlock.ts";
 
 type Calls = { args: string[]; cwd: string }[];
@@ -765,6 +765,42 @@ test("S8: a session whose init process is gone leaves a longer-timeout lock that
 	const result = await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS, run: async (a) => { calls.push(a[0]); return true; } });
 	assert.deepEqual(calls, ["init"], "the dead owner's lock was recovered");
 	assert.deepEqual(result, { action: "init", ok: true });
+});
+
+// --- S6/S3: at session start the configured timeout bounds the stale-engine rebuild, never a plain sync. ---
+
+type TimedCalls = { args: string[]; timeoutMs: number }[];
+
+function timedRun(calls: TimedCalls) {
+	return async (args: string[], _cwd: string, timeoutMs: number) => {
+		calls.push({ args, timeoutMs });
+		return true;
+	};
+}
+
+test("S6: a configured initialization timeout bounds the startup rebuild a stale-engine warning triggers", async () => {
+	const calls: TimedCalls = [];
+	const result = await autoIndex({
+		cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), timeoutMs: 180_000,
+		staleEngine: async () => true,
+		run: timedRun(calls),
+	});
+	assert.deepEqual(calls, [{ args: ["index", "-q"], timeoutMs: 180_000 }]);
+	assert.deepEqual(result, { action: "reindex", ok: true });
+});
+
+test("S3: a configured initialization timeout leaves a startup plain sync on the sync timeout, coordinated or not", async () => {
+	for (const sync of [undefined, runsHere()]) {
+		const calls: TimedCalls = [];
+		const result = await autoIndex({
+			cwd: CWD, env: {}, reason: "startup", exists: withFiles(".codegraph"), timeoutMs: 180_000, sync,
+			staleEngine: async () => false,
+			run: timedRun(calls),
+		});
+		const label = sync === undefined ? "uncoordinated" : "coordinated";
+		assert.deepEqual(calls, [{ args: ["sync", "-q"], timeoutMs: SYNC_TIMEOUT_MS }], label);
+		assert.deepEqual(result, { action: "sync", ok: true }, label);
+	}
 });
 
 // --- Real CodeGraph CLI: the promises, observed on disk and through the CLI. ---
