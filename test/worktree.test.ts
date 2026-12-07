@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { lookupWorktree, worktreeOf } from "../src/worktree.ts";
 
 const scratch = (): string => {
@@ -325,6 +325,14 @@ test("lookupWorktree: a linked worktree of a submodule (repository under the sup
 // git itself lists `<other>` as the main worktree. lookupWorktree follows that attribution, so a linked worktree is
 // gated by `<other>`'s policy, not by the real main checkout's. This pins the observed behavior; it is not a guarantee.
 
+// Same directory, whatever separators git prints and whatever the platform's case rules: resolve() normalizes the
+// separators, and only Windows folds case, so this assertion also holds on a POSIX host.
+const samePath = (a: string, b: string): boolean => {
+	const left = resolve(a);
+	const right = resolve(b);
+	return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+};
+
 test("lookupWorktree: a linked worktree of a separate store named .git is attributed to the store's parent folder, as git does (known limitation)", (t) => {
 	const base = scratch();
 	cleanup(t, base);
@@ -335,10 +343,10 @@ test("lookupWorktree: a linked worktree of a separate store named .git is attrib
 	committedRepo(main, join(other, ".git"));
 	gitIn(main, "worktree", "add", "-q", worktree, "-b", "wt-branch");
 	const listed = gitIn(worktree, "worktree", "list", "--porcelain").split(/\r?\n/, 1)[0] ?? "";
-	assert.equal(listed.replace(/^worktree\s+/, "").replaceAll("/", "\\").toLowerCase(), other.toLowerCase(), "git lists the store's parent folder as the main worktree");
+	assert.ok(samePath(listed.replace(/^worktree\s+/, ""), other), `git lists the store's parent folder as the main worktree: ${listed}`);
 	for (const dir of [worktree, main]) {
 		const found = lookupWorktree(dir);
 		assert.equal(found.worktree, true, JSON.stringify(found));
-		if (found.worktree) assert.equal(found.commonRoot.toLowerCase(), other.toLowerCase(), "the real main checkout is not identified");
+		if (found.worktree) assert.ok(samePath(found.commonRoot, other), `the real main checkout is not identified: ${found.commonRoot}`);
 	}
 });
