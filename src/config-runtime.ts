@@ -74,7 +74,8 @@ export interface AutoIndexStartInput {
 	exists(path: string): boolean;
 	/**
 	 * Whether `cwd` is a linked worktree. A throw means the main checkout could not be identified (the extension passes
-	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer); the gate then starts nothing.
+	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer and on a linked worktree of a
+	 * `--separate-git-dir` repository); the gate then starts nothing.
 	 */
 	worktreeOf(cwd: string): WorktreeInfo;
 	/** Asks the user before a first index; true only on an explicit yes. */
@@ -253,7 +254,8 @@ export interface CompactionSyncStartInput {
 	config(root: string): ResolvedConfig;
 	/**
 	 * Whether `cwd` is a linked worktree. A throw means the main checkout could not be identified (the extension passes
-	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer); the gate then starts nothing.
+	 * `lookupWorktree`, which throws on an unreadable or broken `.git` pointer and on a linked worktree of a
+	 * `--separate-git-dir` repository); the gate then starts nothing.
 	 */
 	worktreeOf(cwd: string): WorktreeInfo;
 	/** Requests the background compaction sync; called at most once, and only when the policy allows it. */

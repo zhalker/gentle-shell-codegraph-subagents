@@ -1032,3 +1032,209 @@ test("a compaction in an indexed worktree whose .git is a dangling symlink start
 	danglePointer(cwd);
 	assertCompactionWithheld(await compactIn(cwd, home.dir, t, {}, true), repo, cwd);
 });
+
+// --- Linked worktrees whose repository is a separate store (`git init --separate-git-dir`) (S4, S10) ---
+// Nothing on disk names such a worktree's main checkout, so its policy cannot be checked: both production gates
+// (startGatedAutoIndex and startGatedCompactionSync with `lookupWorktree`) start nothing rather than treat the worktree
+// as an ordinary project. The main checkout itself and a bare repository's worktrees keep their own gate.
+
+/** A main checkout whose repository lives in a separate store, with a main index and one unindexed linked worktree. */
+function separateStoreRepoWithWorktree(t: { after(fn: () => void): void }): { repo: string; worktree: string } {
+	const base = temp("pcs-rt-sep-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const repo = join(base, "main");
+	mkdirSync(repo);
+	git(repo, ["init", "-q", "--separate-git-dir", join(base, "store.git")]);
+	writeFileSync(join(repo, "file.txt"), "x\n");
+	git(repo, ["add", "file.txt"]);
+	git(repo, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const worktree = join(base, "wt");
+	git(repo, ["worktree", "add", "-q", worktree, "-b", "wt-branch"]);
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "main index");
+	return { repo, worktree };
+}
+
+/** A bare repository with one unindexed linked worktree; there is no main checkout. */
+function bareRepoWithWorktree(t: { after(fn: () => void): void }): { worktree: string } {
+	const base = temp("pcs-rt-bare-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const source = join(base, "source");
+	mkdirSync(source);
+	git(source, ["init", "-q"]);
+	writeFileSync(join(source, "file.txt"), "x\n");
+	git(source, ["add", "file.txt"]);
+	git(source, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const bare = join(base, "bare.git");
+	git(base, ["clone", "-q", "--bare", source, bare]);
+	const worktree = join(base, "wt");
+	git(bare, ["worktree", "add", "-q", worktree, "-b", "wt-branch"]);
+	return { worktree };
+}
+
+test("a session in a linked worktree of a separate-git-dir repository does no work when the main project is disabled, even if the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = separateStoreRepoWithWorktree(t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: true });
+	const record = await startAsParent(worktree, home.dir);
+	assertParentWithheld(record, repo, worktree);
+	assert.deepEqual(record.said, []);
+});
+
+test("a child in a linked worktree of a separate-git-dir repository does no work when the main project is disabled, even if the worktree enables CodeGraph (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = separateStoreRepoWithWorktree(t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: true });
+	const record = await startAsChild(worktree, home.dir);
+	assertWithheld(record, worktree);
+	assert.deepEqual(record.said, []);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted");
+});
+
+test("a session in a linked worktree of a separate-git-dir repository fails closed even with no config files: its main checkout cannot be identified (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = separateStoreRepoWithWorktree(t);
+	const record = await startAsParent(worktree, home.dir);
+	assertParentWithheld(record, repo, worktree);
+	assert.deepEqual(record.said, []);
+});
+
+test("a compaction in an indexed linked worktree of a separate-git-dir repository starts no sync or rebuild when the main project is disabled (S4, S7, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = separateStoreRepoWithWorktree(t);
+	indexWorktree(worktree);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: true });
+	assertCompactionWithheld(await compactIn(worktree, home.dir, t, {}, true), repo, worktree);
+});
+
+test("a compaction in an indexed linked worktree of a separate-git-dir repository fails closed even with no config files (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = separateStoreRepoWithWorktree(t);
+	indexWorktree(worktree);
+	assertCompactionWithheld(await compactIn(worktree, home.dir, t), repo, worktree);
+});
+
+test("the main checkout of a separate-git-dir repository keeps its own gate at startup and compaction (S3, S4, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo } = separateStoreRepoWithWorktree(t);
+	const enabled = await startAsParent(repo, home.dir);
+	assert.equal(enabled.started, true);
+	assert.deepEqual(enabled.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.deepEqual(enabled.runs, [["sync", "-q"]]);
+	const compacted = await compactIn(repo, home.dir, t);
+	assert.equal(compacted.started, true);
+	assert.deepEqual(compacted.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(compacted.outcomes, ["synced"]);
+
+	write(localPath(repo), { enabled: false });
+	const disabled = await startAsParent(repo, home.dir);
+	assert.equal(disabled.started, false);
+	assert.deepEqual(disabled.prepared, []);
+	assert.deepEqual(disabled.said, ["CodeGraph indexing is disabled for this project (local)"]);
+	const withheld = await compactIn(repo, home.dir, t);
+	assert.equal(withheld.started, false);
+	assert.deepEqual(withheld.runs, []);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "disabling never deletes the index");
+});
+
+test("a linked worktree of a bare repository keeps its own gate at startup and compaction (S3, S4, preserved)", async (t) => {
+	const home = tempConfigHome(t);
+	const { worktree } = bareRepoWithWorktree(t);
+	const started = await startAsParent(worktree, home.dir);
+	assert.equal(started.started, true);
+	assert.deepEqual(started.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	indexWorktree(worktree);
+	const compacted = await compactIn(worktree, home.dir, t);
+	assert.equal(compacted.started, true);
+	assert.deepEqual(compacted.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(compacted.outcomes, ["synced"]);
+
+	write(localPath(worktree), { enabled: false });
+	const disabled = await startAsParent(worktree, home.dir);
+	assert.equal(disabled.started, false);
+	assert.deepEqual(disabled.said, ["CodeGraph indexing is disabled for this project (local)"]);
+	const withheld = await compactIn(worktree, home.dir, t);
+	assert.equal(withheld.started, false);
+	assert.deepEqual(withheld.runs, []);
+	assert.equal(readFileSync(seededDb(worktree), "utf8"), "worktree index", "disabling never deletes the index");
+});
+
+// --- Known limitation (docs/known-limits.md): a separate store named `.git` follows git's own attribution (S4, S10) ---
+// With `git init --separate-git-dir <other>/.git`, git lists `<other>` as the main worktree and nothing on disk names
+// the real main checkout, so both production gates check `<other>`'s policy: a disable in the real main checkout does
+// not reach its linked worktrees. These tests pin that observed behavior and the documented workaround (disable or
+// exclude the worktree or `<other>`); they do not claim the real main checkout's policy is enforced.
+
+/** A main checkout whose repository is a separate store named `.git` inside another folder, with one indexed worktree. */
+function dotGitStoreRepoWithWorktree(t: { after(fn: () => void): void }): { repo: string; other: string; worktree: string } {
+	const base = temp("pcs-rt-dotgit-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const other = join(base, "other");
+	mkdirSync(other);
+	const repo = join(base, "main");
+	mkdirSync(repo);
+	git(repo, ["init", "-q", "--separate-git-dir", join(other, ".git")]);
+	writeFileSync(join(repo, "file.txt"), "x\n");
+	git(repo, ["add", "file.txt"]);
+	git(repo, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const worktree = join(base, "wt");
+	git(repo, ["worktree", "add", "-q", worktree, "-b", "wt-branch"]);
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "main index");
+	indexWorktree(worktree);
+	return { repo, other, worktree };
+}
+
+test("a linked worktree of a separate store named .git is gated by the store's parent folder: a disable in the real main checkout does not reach it at startup or compaction (known limitation)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = dotGitStoreRepoWithWorktree(t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: true });
+	const started = await startAsParent(worktree, home.dir);
+	assert.equal(started.started, true, "observed: the startup gate starts");
+	assert.deepEqual(started.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	const compacted = await compactIn(worktree, home.dir, t);
+	assert.equal(compacted.started, true, "observed: the compaction gate starts");
+	assert.deepEqual(compacted.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	const mainSession = await startAsParent(repo, home.dir);
+	assert.equal(mainSession.started, false, "the real main checkout's own session still honors its disable");
+	assert.deepEqual(mainSession.said, ["CodeGraph indexing is disabled for this project (local)"]);
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the main index is never deleted");
+});
+
+test("a linked worktree of a separate store named .git is withheld at startup and compaction when the store's parent folder is disabled or excluded (documented workaround)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, other, worktree } = dotGitStoreRepoWithWorktree(t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: true });
+	write(localPath(other), { enabled: false });
+	const disabled = await startAsParent(worktree, home.dir);
+	assert.equal(disabled.started, false);
+	assert.deepEqual(disabled.prepared, []);
+	assert.deepEqual(disabled.runs, []);
+	assert.deepEqual(disabled.said, ["CodeGraph indexing is disabled for this project (configuration)"]);
+	assertCompactionWithheld(await compactIn(worktree, home.dir, t), repo, worktree);
+
+	rmSync(localPath(other));
+	write(home.globalPath(), { codegraph: { excludedProjects: [other] } });
+	const excluded = await startAsParent(worktree, home.dir);
+	assert.equal(excluded.started, false);
+	assert.deepEqual(excluded.prepared, []);
+	assertCompactionWithheld(await compactIn(worktree, home.dir, t), repo, worktree);
+});
+
+test("a linked worktree of a separate store named .git is withheld at startup and compaction when the worktree itself is disabled (documented workaround)", async (t) => {
+	const home = tempConfigHome(t);
+	const { repo, worktree } = dotGitStoreRepoWithWorktree(t);
+	write(localPath(repo), { enabled: false });
+	write(localPath(worktree), { enabled: false });
+	const record = await startAsParent(worktree, home.dir);
+	assert.equal(record.started, false);
+	assert.deepEqual(record.prepared, []);
+	assert.deepEqual(record.runs, []);
+	assert.deepEqual(record.said, ["CodeGraph indexing is disabled for this project (local)"]);
+	assertCompactionWithheld(await compactIn(worktree, home.dir, t), repo, worktree);
+});

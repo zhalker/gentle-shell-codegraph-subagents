@@ -212,3 +212,133 @@ test("lookupWorktree: a .git link to a real git directory is an ordinary reposit
 	symlinkSync(join(repo, ".git"), join(checkout, ".git"), "junction");
 	assert.deepEqual(lookupWorktree(checkout), { worktree: false });
 });
+
+// --- lookupWorktree: linked worktrees whose repository is not a checkout's `.git` directory ---
+// A linked worktree's gitdir names its repository in `commondir`. When that repository is a `--separate-git-dir`
+// store, nothing on disk names the main checkout (git itself lists the store as the main worktree), so the strict
+// lookup fails closed instead of reporting an ordinary project or an unrelated ancestor checkout.
+
+const gitIn = (cwd: string, ...args: string[]): string =>
+	execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "protocol.file.allow=always", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/** A committed checkout at `repo`, optionally with its repository kept in a separate store. */
+function committedRepo(repo: string, store?: string): void {
+	mkdirSync(repo, { recursive: true });
+	if (store === undefined) gitIn(repo, "init", "-q");
+	else gitIn(repo, "init", "-q", "--separate-git-dir", store);
+	writeFileSync(join(repo, "file.txt"), "x\n");
+	gitIn(repo, "add", "file.txt");
+	gitIn(repo, "commit", "-qm", "x");
+}
+
+test("lookupWorktree: a linked worktree of a --separate-git-dir repository is a failed lookup: its main checkout cannot be identified", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const main = join(base, "main");
+	const worktree = join(base, "wt");
+	committedRepo(main, join(base, "store.git"));
+	gitIn(main, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	assert.throws(() => lookupWorktree(worktree), /main checkout cannot be identified/);
+	assert.deepEqual(lookupWorktree(main), { worktree: false }, "the main checkout itself stays an ordinary repository");
+	assert.deepEqual(worktreeOf(worktree), { worktree: false }, "the lenient lookup keeps its answer (preserved)");
+});
+
+test("lookupWorktree: a linked worktree of a separate store kept inside an unrelated checkout is not attributed to that checkout", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const unrelated = join(base, "unrelated");
+	committedRepo(unrelated);
+	mkdirSync(join(unrelated, "stores"));
+	const main = join(base, "main");
+	const worktree = join(base, "wt");
+	committedRepo(main, join(unrelated, "stores", "store.git"));
+	gitIn(main, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	assert.throws(() => lookupWorktree(worktree), /main checkout cannot be identified/);
+});
+
+test("lookupWorktree: a linked worktree whose commondir cannot be read is a failed lookup", (t) => {
+	const { worktree, base } = realWorktree();
+	cleanup(t, base);
+	const pointer = readFileSync(join(worktree, ".git"), "utf8").trim().replace(/^gitdir:\s*/i, "");
+	const restore = makeUnreadable(join(pointer, "commondir"));
+	if (restore === undefined) { t.skip("cannot make a file unreadable as root"); return; }
+	let strict: unknown;
+	try { lookupWorktree(worktree); } catch (error) { strict = error; } finally { restore(); }
+	assert.match(String(strict), /commondir/);
+});
+
+test("lookupWorktree: a linked worktree of a bare repository keeps its answer: no main checkout, not a worktree (preserved)", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const source = join(base, "source");
+	committedRepo(source);
+	const bare = join(base, "bare.git");
+	gitIn(base, "clone", "-q", "--bare", source, bare);
+	const worktree = join(base, "wt");
+	gitIn(bare, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	assert.deepEqual(lookupWorktree(worktree), { worktree: false });
+	assert.deepEqual(worktreeOf(worktree), { worktree: false });
+});
+
+test("lookupWorktree: a linked worktree of a repository nested in another checkout resolves the nested repository (preserved)", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const outer = join(base, "outer");
+	committedRepo(outer);
+	const inner = join(outer, "inner");
+	committedRepo(inner);
+	const worktree = join(base, "wt");
+	gitIn(inner, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	const found = lookupWorktree(worktree);
+	assert.equal(found.worktree, true, JSON.stringify(found));
+	if (found.worktree) assert.equal(found.commonRoot.toLowerCase(), inner.toLowerCase());
+});
+
+test("lookupWorktree: a submodule checkout keeps its answer: the superproject is its common root (preserved)", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const source = join(base, "source");
+	committedRepo(source);
+	const outer = join(base, "outer");
+	committedRepo(outer);
+	gitIn(outer, "submodule", "add", "-q", source, "sub");
+	const found = lookupWorktree(join(outer, "sub"));
+	assert.equal(found.worktree, true, JSON.stringify(found));
+	if (found.worktree) assert.equal(found.commonRoot.toLowerCase(), outer.toLowerCase());
+});
+
+test("lookupWorktree: a linked worktree of a submodule (repository under the superproject's .git/modules) is a failed lookup", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const source = join(base, "source");
+	committedRepo(source);
+	const outer = join(base, "outer");
+	committedRepo(outer);
+	gitIn(outer, "submodule", "add", "-q", source, "sub");
+	const worktree = join(base, "sub-wt");
+	gitIn(join(outer, "sub"), "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	assert.throws(() => lookupWorktree(worktree), /main checkout cannot be identified/);
+});
+
+// --- Known limitation (docs/known-limits.md): a separate store named `.git` follows git's own attribution ---
+// `git init --separate-git-dir <other>/.git` leaves metadata identical to an ordinary checkout's `.git` directory, and
+// git itself lists `<other>` as the main worktree. lookupWorktree follows that attribution, so a linked worktree is
+// gated by `<other>`'s policy, not by the real main checkout's. This pins the observed behavior; it is not a guarantee.
+
+test("lookupWorktree: a linked worktree of a separate store named .git is attributed to the store's parent folder, as git does (known limitation)", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const other = join(base, "other");
+	mkdirSync(other);
+	const main = join(base, "main");
+	const worktree = join(base, "wt");
+	committedRepo(main, join(other, ".git"));
+	gitIn(main, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	const listed = gitIn(worktree, "worktree", "list", "--porcelain").split(/\r?\n/, 1)[0] ?? "";
+	assert.equal(listed.replace(/^worktree\s+/, "").replaceAll("/", "\\").toLowerCase(), other.toLowerCase(), "git lists the store's parent folder as the main worktree");
+	for (const dir of [worktree, main]) {
+		const found = lookupWorktree(dir);
+		assert.equal(found.worktree, true, JSON.stringify(found));
+		if (found.worktree) assert.equal(found.commonRoot.toLowerCase(), other.toLowerCase(), "the real main checkout is not identified");
+	}
+});

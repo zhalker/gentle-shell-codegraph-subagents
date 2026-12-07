@@ -75,8 +75,9 @@ async function startAutoIndex(reason: SessionStartReason, ctx: ExtensionContext)
 		hasUI: ctx.hasUI,
 		config: projectConfig,
 		exists: existsSync,
-		// The strict lookup: an unreadable or broken `.git` pointer throws, and the gate fails closed instead of
-		// treating the worktree as an ordinary project and skipping its main checkout's policy.
+		// The strict lookup: an unreadable or broken `.git` pointer, or a linked worktree whose main checkout cannot be
+		// identified (a `--separate-git-dir` repository), throws, and the gate fails closed instead of treating the
+		// worktree as an ordinary project and skipping its main checkout's policy.
 		worktreeOf: lookupWorktree,
 		requestConsent: () => requestFirstIndexConsent(ctx),
 		say,
@@ -183,7 +184,8 @@ export default function (pi: ExtensionAPI) {
 		startGatedCompactionSync({
 			cwd: ctx.cwd,
 			config: projectConfig,
-			// Strict, as at session start: a `.git` pointer that cannot be read or resolved starts nothing.
+			// Strict, as at session start: a `.git` pointer that cannot be read or resolved, or a linked worktree whose main
+			// checkout cannot be identified, starts nothing.
 			worktreeOf: lookupWorktree,
 			start: (policy) => void compactionSync({
 				cwd: ctx.cwd,

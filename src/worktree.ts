@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 /**
  * How a directory relates to a git repository. A linked worktree carries its own `.codegraph` decision: it
@@ -71,8 +71,11 @@ function statIfPresent(path: string): ReturnType<typeof statSync> | undefined {
  * directory (a checkout made with `--separate-git-dir`). A linked worktree resolves to its common root. A `.git`
  * entry that cannot be stat'ed or read (including a dangling `.git` symlink or junction, which is present, not
  * absent), a pointer without a `gitdir:` line, and a pointer to a missing gitdir are failed lookups: the main checkout cannot be identified, so a caller gating on its policy must fail closed rather
- * than treat the directory as an ordinary project. {@link worktreeOf} keeps its lenient answer for every other
- * caller.
+ * than treat the directory as an ordinary project. So is a linked worktree (a gitdir with a `commondir` file) whose
+ * repository is a non-bare store other than a checkout's `.git` directory (`git init --separate-git-dir`): nothing on
+ * disk names its main checkout, and git itself lists the store as the main worktree. A `commondir` or repository
+ * config that cannot be read is a failed lookup too. A bare repository's worktrees keep the answer below (no main
+ * checkout). {@link worktreeOf} keeps its lenient answer for every other caller.
  */
 export function lookupWorktree(cwd: string): WorktreeInfo {
 	const dotGit = join(cwd, ".git");
@@ -94,6 +97,10 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
 		throw new Error(`cannot resolve the .git pointer at ${dotGit}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (target === undefined) throw new Error(`the .git pointer at ${dotGit} names a missing gitdir ${gitdir}`);
+	const commonDir = linkedCommonDir(gitdir);
+	if (commonDir !== undefined && basename(commonDir) !== ".git" && !isBareRepository(commonDir)) {
+		throw new Error(`the .git pointer at ${dotGit} names a linked worktree of ${commonDir}, whose main checkout cannot be identified`);
+	}
 	// The worktree gitdir is <commonRoot>/.git/worktrees/<name>; walk up to the .git directory itself.
 	let dir = dirname(gitdir);
 	while (true) {
@@ -103,4 +110,53 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
 		if (parent === dir) return { worktree: false };
 		dir = parent;
 	}
+}
+
+/**
+ * The repository (common git directory) a linked worktree's gitdir names in its `commondir` file, or undefined when
+ * the gitdir has none (an ordinary repository or a submodule's gitdir). A `commondir` that cannot be read or is
+ * empty throws.
+ */
+function linkedCommonDir(gitdir: string): string | undefined {
+	const path = join(gitdir, "commondir");
+	let text: string;
+	try {
+		if (statIfPresent(path) === undefined) return undefined;
+		text = readFileSync(path, "utf8").trim();
+	} catch (error) {
+		throw new Error(`cannot read the worktree commondir at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (text === "") throw new Error(`the worktree commondir at ${path} is empty`);
+	return resolve(gitdir, text);
+}
+
+/**
+ * Whether the repository at `commonDir` declares itself bare (`core.bare` true in its own `config`). Only an explicit
+ * true value counts; anything else, including a setting reached only through an `include`, is not bare. A config that
+ * cannot be read throws.
+ */
+function isBareRepository(commonDir: string): boolean {
+	const path = join(commonDir, "config");
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		throw new Error(`cannot read the repository config at ${path}: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	let inCore = false;
+	let bare = false;
+	for (const raw of text.split(/\r?\n/)) {
+		let line = raw.trim();
+		const section = /^\[([^\]]*)\]\s*(.*)$/.exec(line);
+		if (section) {
+			inCore = section[1].trim().toLowerCase() === "core";
+			line = section[2];
+		}
+		if (!inCore) continue;
+		const entry = /^bare\s*(?:=\s*([^;#]*))?(?:[;#].*)?$/i.exec(line);
+		if (!entry) continue;
+		const value = entry[1] === undefined ? "true" : entry[1].trim().toLowerCase();
+		bare = value === "true" || value === "yes" || value === "on" || value === "1";
+	}
+	return bare;
 }
