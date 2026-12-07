@@ -129,15 +129,15 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
  * `--separate-git-dir` checkout), which names no enclosing checkout here. A submodule is stored at
  * `<root>/.git/modules/<name>`, and one initialized inside a linked worktree at
  * `<root>/.git/worktrees/<worktree>/modules/<name>`: both resolve to `<root>`, the main checkout whose policy governs
- * the submodule. A `modules` gitdir whose enclosing checkout cannot be confirmed fails closed rather than escaping it.
+ * the submodule. A `modules` gitdir always lives under that `.git`, so the implied root is the checkout unless it holds
+ * no `.git` directory of its own.
  */
 function enclosingCheckout(gitdir: string): string | undefined {
 	const path = resolve(gitdir);
 	const match = /[\\/]\.git[\\/](?:worktrees[\\/][^\\/]+[\\/])?modules[\\/]/i.exec(path);
 	if (match === null || match.index <= 0) return undefined;
 	const root = path.slice(0, match.index);
-	if (statIfPresent(join(root, ".git"))?.isDirectory()) return root;
-	throw new Error(`the gitdir at ${path} belongs to no checkout that can be identified`);
+	return statIfPresent(join(root, ".git"))?.isDirectory() ? root : undefined;
 }
 
 /**
