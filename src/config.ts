@@ -95,6 +95,14 @@ export interface ResolvedConfig extends CodegraphConfig {
 	errors: string[];
 }
 
+/**
+ * The longest accepted `initialization.timeoutMinutes` (150119987578): the largest whole number of minutes whose
+ * milliseconds plus the init lock's 60 000 ms margin is still a safe integer. A larger value could lose
+ * millisecond precision or even become Infinity once converted, leaving a writer that never times out under a
+ * lock that expires at the default limit.
+ */
+export const MAX_TIMEOUT_MINUTES = Math.floor((Number.MAX_SAFE_INTEGER - 60_000) / 60_000);
+
 /** Proposed config file names, under gentle-pi's config home; see docs/configuration.md. */
 export const GLOBAL_CONFIG_FILENAME = "codegraph-subagents.json";
 export const POLICY_CONFIG_FILENAME = "codegraph-subagents-policy.json";
@@ -192,8 +200,8 @@ export function parseConfig(raw: unknown, platform: NodeJS.Platform = process.pl
 			}
 			if ("timeoutMinutes" in init) {
 				const value = init.timeoutMinutes;
-				if (typeof value === "number" && Number.isInteger(value) && value > 0) partial.timeoutMinutes = value;
-				else errors.push(`codegraph.initialization.timeoutMinutes must be a positive integer, got ${JSON.stringify(value)}`);
+				if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= MAX_TIMEOUT_MINUTES) partial.timeoutMinutes = value;
+				else errors.push(`codegraph.initialization.timeoutMinutes must be a positive integer no greater than ${MAX_TIMEOUT_MINUTES}, got ${JSON.stringify(value)}`);
 			}
 			config.initialization = partial;
 		} else if (init !== undefined && init !== null) {

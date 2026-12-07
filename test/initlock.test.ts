@@ -1,6 +1,6 @@
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -374,4 +374,95 @@ test("S18 real: the shell of a spawned init dies while the init goes on: the loc
 	assert.ok(await waitUntilGone(initPid, 10_000), "the init is gone too");
 	assert.equal(isInitLocked(project, { dir }), true, "its pid is no longer alive, but the shell was never proof of death");
 	assert.equal(isInitLocked(project, { dir, now: () => Date.now() + PROXY_TRUST_MS + 1_000 }), false, "past that window the lock is stale again");
+});
+
+// --- A configured initialization timeout longer than the default must not let the lock expire under a live writer. ---
+
+const LONG_TIMEOUT_MS = 30 * 60_000;
+/** Past the default stale limit, but well inside a 30-minute init. */
+const PAST_DEFAULT = LOCK_MAX_AGE_MS + 60_000;
+/** Scratch folders of the S8 tests, removed once the file is done. */
+const s8Scratch: string[] = [];
+after(() => { for (const path of s8Scratch) rmSync(path, { recursive: true, force: true }); });
+function scratchS8(): { dir: string; project: string } {
+	const made = scratch();
+	s8Scratch.push(made.dir, made.project);
+	return made;
+}
+
+test("S8: an init running a longer configured timeout keeps its lock past the default limit while its process lives", () => {
+	for (const kind of ["init", undefined] as const) {
+		const { dir, project } = scratchS8();
+		const start = Date.now();
+		const held = tryAcquireInitLock(project, { dir, now: () => start }, kind, LONG_TIMEOUT_MS);
+		assert.equal(held.status, "acquired");
+		const at = (offset: number) => ({ dir, isAlive: () => true, now: () => start + offset });
+		assert.equal(isInitLocked(project, at(PAST_DEFAULT)), true, "a 30-minute init is still within its time after 12 minutes");
+		assert.equal(isInitRunning(project, at(PAST_DEFAULT)), true);
+		assert.deepEqual(tryAcquireInitLock(project, at(PAST_DEFAULT)), { status: "busy" }, "a reader without that configuration must not start a second writer");
+		assert.deepEqual(tryAcquireInitLock(project, at(PAST_DEFAULT), "sync"), { status: "busy" }, "nor a sync");
+		// Bounded: beyond the configured timeout plus the same one-minute margin the record is not trusted any more.
+		const beyond = LONG_TIMEOUT_MS + 60_000 + 1;
+		assert.equal(isInitLocked(project, at(beyond)), false, "beyond its own timeout and margin the lock is stale again");
+		const taken = tryAcquireInitLock(project, at(beyond));
+		assert.equal(taken.status, "acquired");
+		if (taken.status === "acquired") taken.release();
+		if (held.status === "acquired") held.release();
+	}
+});
+
+test("S8: a longer configured timeout never keeps a dead owner's lock: it is recovered at once", () => {
+	const { dir, project } = scratchS8();
+	const start = Date.now();
+	const held = tryAcquireInitLock(project, { dir, now: () => start }, "init", LONG_TIMEOUT_MS);
+	assert.equal(held.status, "acquired");
+	if (held.status !== "acquired") return;
+	held.adopt(424242);
+	const dead = { dir, isAlive: () => false, now: () => start + PAST_DEFAULT };
+	assert.equal(isInitLocked(project, dead), false, "neither the session nor its init lives: stale, whatever the timeout");
+	const taken = tryAcquireInitLock(project, dead);
+	assert.equal(taken.status, "acquired");
+	if (taken.status === "acquired") taken.release();
+	held.release();
+});
+
+test("S8: on Windows, past the default limit a longer init is still recognised by CodeGraph's own lock once the shell is gone", () => {
+	const { dir, project } = scratchS8();
+	const start = Date.now();
+	const held = tryAcquireInitLock(project, { dir, now: () => start }, "init", LONG_TIMEOUT_MS);
+	assert.equal(held.status, "acquired");
+	if (held.status !== "acquired") return;
+	held.adopt(424242, { proxy: true });
+	mkdirSync(join(project, ".codegraph"), { recursive: true });
+	writeFileSync(join(project, ".codegraph", "codegraph.lock"), String(process.pid));
+	const shellGone = { dir, isAlive: () => false, now: () => start + PAST_DEFAULT };
+	assert.equal(isInitLocked(project, shellGone), true, "the init named by CodeGraph's lock is alive");
+	assert.deepEqual(tryAcquireInitLock(project, shellGone), { status: "busy" });
+	writeFileSync(join(project, ".codegraph", "codegraph.lock"), "");
+	assert.equal(isInitLocked(project, shellGone), false, "no live init and the proxy window is long over: stale");
+	held.release();
+});
+
+test("S8: a configured timeout shorter than the default never shortens the default limit", () => {
+	const { dir, project } = scratchS8();
+	const start = Date.now();
+	const held = tryAcquireInitLock(project, { dir, now: () => start }, "init", 2 * 60_000);
+	assert.equal(held.status, "acquired");
+	assert.equal(isInitLocked(project, { dir, isAlive: () => true, now: () => start + LOCK_MAX_AGE_MS - 1_000 }), true);
+	assert.equal(isInitLocked(project, { dir, isAlive: () => true, now: () => start + LOCK_MAX_AGE_MS + 1_000 }), false);
+	if (held.status === "acquired") held.release();
+});
+
+test("S8: an owner record with an unusable time limit is not trusted like a valid one", () => {
+	for (const maxAgeMs of [-1, 0, "30", null]) {
+		const { dir, project } = scratchS8();
+		const held = tryAcquireInitLock(project, { dir });
+		assert.equal(held.status, "acquired");
+		const lockDir = join(dir, lockEntries(dir)[0]);
+		const record = JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8"));
+		writeFileSync(join(lockDir, "owner.json"), JSON.stringify({ ...record, maxAgeMs }));
+		const longAgo = new Date(Date.now() - 120_000);
+		utimesSync(lockDir, longAgo, longAgo);
+		assert.equal(isInitLocked(project, { dir, isAlive: () => true }), false, JSON.stringify(maxAgeMs));
+	}
 });

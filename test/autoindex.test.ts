@@ -1,11 +1,11 @@
-import { test } from "node:test";
+import { after, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph } from "../src/autoindex.ts";
-import { realInitLock } from "../src/initlock.ts";
+import { delimiter, join } from "node:path";
+import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph, runRebuildAttempt, runSyncAttempt } from "../src/autoindex.ts";
+import { LOCK_MAX_AGE_MS, isInitLocked, isInitRunning, realInitLock, tryAcquireInitLock, type InitLock } from "../src/initlock.ts";
 
 type Calls = { args: string[]; cwd: string }[];
 
@@ -251,13 +251,28 @@ test("S18: CodeGraph's own lock names the process writing the index, and counts 
 	assert.equal(codegraphWritingIndex(join(dir, "nowhere")), false);
 });
 
+/**
+ * Puts a fake `codegraph` in `dir` that runs `dir/fake.js` with node: the `.cmd` shim cmd.exe resolves on Windows, an
+ * executable shell script elsewhere (where `codegraphSpawn` runs a bare `codegraph` without a shell).
+ */
+function installFakeCodegraph(dir: string): void {
+	if (process.platform === "win32") {
+		writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+		return;
+	}
+	const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+	const shim = join(dir, "codegraph");
+	writeFileSync(shim, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(dir, "fake.js"))} "$@"\n`);
+	chmodSync(shim, 0o755);
+}
+
 test("S18: a timed-out runCodegraph resolves only once the killed process is gone", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pcs-kill-"));
 	const pidFile = join(dir, "fake.pid");
 	writeFileSync(join(dir, "fake.js"), `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 120000);\n`);
-	writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+	installFakeCodegraph(dir);
 	const oldPath = process.env.PATH ?? "";
-	process.env.PATH = `${dir};${oldPath}`;
+	process.env.PATH = `${dir}${delimiter}${oldPath}`;
 	try {
 		const started = Date.now();
 		let spawned: { pid: number; proxy?: boolean } | undefined;
@@ -271,6 +286,73 @@ test("S18: a timed-out runCodegraph resolves only once the killed process is gon
 		assert.throws(() => process.kill(pid, 0), `the killed init (pid ${pid}) is gone`);
 	} finally {
 		process.env.PATH = oldPath;
+	}
+});
+
+/**
+ * Runs a fake `codegraph` that exits 0 after `runForMs`, under `runCodegraph` with `timeoutMs`, and returns the
+ * outcome plus any TimeoutOverflowWarning Node emitted meanwhile (a delay above 2^31-1 ms fires after 1 ms).
+ */
+async function runFakeWithTimeout(timeoutMs: number, runForMs: number): Promise<{ ok: boolean; overflow: string[] }> {
+	const dir = mkdtempSync(join(tmpdir(), "pcs-long-timeout-"));
+	writeFileSync(join(dir, "fake.js"), `setTimeout(() => process.exit(0), ${runForMs});\n`);
+	installFakeCodegraph(dir);
+	const oldPath = process.env.PATH ?? "";
+	process.env.PATH = `${dir}${delimiter}${oldPath}`;
+	const overflow: string[] = [];
+	const onWarning = (warning: Error) => { if (warning.name === "TimeoutOverflowWarning") overflow.push(warning.message); };
+	process.on("warning", onWarning);
+	try {
+		const ok = await runCodegraph(["init", "-y"], dir, timeoutMs);
+		// Warnings are emitted on the next tick: let them arrive before the listener goes.
+		await new Promise((resolve) => setImmediate(resolve));
+		return { ok, overflow };
+	} finally {
+		process.off("warning", onWarning);
+		process.env.PATH = oldPath;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("T2: a configured init timeout of 35792 minutes, above Node's single-timer limit, does not kill the init after 1 ms", async () => {
+	const result = await runFakeWithTimeout(35_792 * 60_000, 1_500);
+	assert.deepEqual(result, { ok: true, overflow: [] });
+});
+
+test("T2: accepted timeouts at and far beyond Node's single-timer limit (35791 minutes and up) let a finishing init succeed", async () => {
+	for (const minutes of [35_791, 100_000, 525_600]) {
+		const result = await runFakeWithTimeout(minutes * 60_000, 300);
+		assert.deepEqual(result, { ok: true, overflow: [] }, `timeoutMinutes=${minutes}`);
+	}
+});
+
+/** Node's longest single timer delay; the mocked clock moves in steps no longer than this, like real time does. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+test("T2: a long configured timeout expires exactly at its deadline, not before (35791, 35792 and 525600 minutes, mocked clock)", { timeout: 60_000 }, async () => {
+	// The chain is exercised with a long but reasonable timeout (15 steps for 525600 minutes); the validation
+	// maximum (150119987578 minutes, over four million steps) is pinned by the config tests instead.
+	for (const minutes of [35_791, 35_792, 525_600]) {
+		const timeoutMs = minutes * 60_000;
+		const dir = mkdtempSync(join(tmpdir(), "pcs-deadline-"));
+		writeFileSync(join(dir, "fake.js"), "setTimeout(() => {}, 120000);\n");
+		installFakeCodegraph(dir);
+		const oldPath = process.env.PATH ?? "";
+		process.env.PATH = `${dir}${delimiter}${oldPath}`;
+		mock.timers.enable({ apis: ["setTimeout"] });
+		try {
+			let outcome: boolean | undefined;
+			const run = runCodegraph(["init", "-y"], dir, timeoutMs).then((ok) => { outcome = ok; return ok; });
+			for (let left = timeoutMs - 1; left > 0; left -= Math.min(left, MAX_TIMER_MS)) mock.timers.tick(Math.min(left, MAX_TIMER_MS));
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(outcome, undefined, `timeoutMinutes=${minutes}: still running 1 ms before the deadline`);
+			mock.timers.tick(1);
+			assert.equal(await run, false, `timeoutMinutes=${minutes}: killed at the deadline`);
+		} finally {
+			mock.timers.reset();
+			process.env.PATH = oldPath;
+			rmSync(dir, { recursive: true, force: true });
+		}
 	}
 });
 
@@ -594,6 +676,97 @@ test("S7: an init holding the index is joined, not rebuilt over, even when the i
 	assert.deepEqual(result, { action: "sync", ok: true, joined: true });
 });
 
+// --- S8: a configured initialization timeout longer than the default keeps one index writer at a time. ---
+
+const LONG_TIMEOUT_MS = 30 * 60_000;
+/** Scratch folders of the S8 tests, removed once the file is done. */
+const s8Scratch: string[] = [];
+after(() => { for (const path of s8Scratch) rmSync(path, { recursive: true, force: true }); });
+
+/** The package's real lock in a scratch folder, read with a clock the test moves: every session of one machine. */
+function clockedLock(): { lock: InitLock; dir: string; project: string; advance(ms: number): void } {
+	const dir = mkdtempSync(join(tmpdir(), "pcs-clock-locks-"));
+	const project = mkdtempSync(join(tmpdir(), "pcs-clock-project-"));
+	s8Scratch.push(dir, project);
+	let now = Date.now();
+	const options = { dir, now: () => now };
+	return {
+		dir,
+		project,
+		advance: (ms) => { now += ms; },
+		lock: {
+			acquire: (p, o) => tryAcquireInitLock(p, options, o?.kind, o?.timeoutMs),
+			isHeld: (p) => isInitLocked(p, options),
+			isInitRunning: (p) => isInitRunning(p, options),
+		},
+	};
+}
+
+test("S8: an init with a longer configured timeout still excludes a second session's init after the default lock limit", async () => {
+	const { lock, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".git") || path.endsWith("package.json");
+	const second: string[] = [];
+	let late: Awaited<ReturnType<typeof autoIndex>> | undefined;
+	const first = await autoIndex({
+		cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS,
+		run: async (args, _cwd, timeoutMs, onSpawn) => {
+			assert.deepEqual([args[0], timeoutMs], ["init", LONG_TIMEOUT_MS]);
+			onSpawn?.(process.pid);
+			// Twelve minutes into a 30-minute init, another session starts in the same project.
+			advance(LOCK_MAX_AGE_MS + 60_000);
+			late = await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, run: async (a) => { second.push(a[0]); return true; } });
+			return true;
+		},
+	});
+	assert.deepEqual(first, { action: "init", ok: true });
+	assert.deepEqual(second, [], "no second writer started while the first init runs");
+	assert.deepEqual(late, { action: "init", ok: true, joined: true });
+	assert.equal(lock.isHeld(project), false, "the first session released the lock");
+});
+
+test("S8: a rebuild with a longer configured timeout still excludes another rebuild and a sync after the default lock limit", async () => {
+	const { lock, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".codegraph");
+	const others: string[] = [];
+	const late: unknown[] = [];
+	const first = await autoIndex({
+		cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS,
+		engineVersion: "2.0.0", readIndexVersion: () => "1.0.0",
+		run: async (args, _cwd, timeoutMs, onSpawn) => {
+			assert.deepEqual([args[0], timeoutMs], ["index", LONG_TIMEOUT_MS]);
+			onSpawn?.(process.pid);
+			advance(LOCK_MAX_AGE_MS + 60_000);
+			const run = async (a: string[]) => { others.push(a[0]); return true; };
+			// A startup reindex of another session, a compaction rebuild and a compaction sync all find the writer.
+			late.push(await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, engineVersion: "2.0.0", readIndexVersion: () => "1.0.0", run }));
+			late.push(await runRebuildAttempt({ cwd: project, lock, run }, () => {}));
+			late.push(await runSyncAttempt({ cwd: project, lock, run }, () => {}));
+			return true;
+		},
+	});
+	assert.deepEqual(first, { action: "reindex", ok: true });
+	assert.deepEqual(others, [], "no second writer started while the first rebuild runs");
+	assert.deepEqual(late, [{ action: "reindex", ok: true, joined: true }, { ran: false }, { ran: false }]);
+	assert.equal(lock.isHeld(project), false);
+});
+
+test("S8: a session whose init process is gone leaves a longer-timeout lock that the next session recovers at once", async () => {
+	const { lock, dir, project, advance } = clockedLock();
+	const exists = (path: string) => path.endsWith(".git") || path.endsWith("package.json");
+	// A session took the lock for a 30-minute init in another process that died: neither pid lives any more.
+	const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+	const orphan = lock.acquire(project, { timeoutMs: LONG_TIMEOUT_MS });
+	assert.equal(orphan.status, "acquired");
+	const lockDir = join(dir, readdirSync(dir).filter((entry) => entry.startsWith("pcs-init-"))[0]);
+	const record = JSON.parse(readFileSync(join(lockDir, "owner.json"), "utf8"));
+	writeFileSync(join(lockDir, "owner.json"), JSON.stringify({ ...record, pid: dead, initPid: dead }));
+	advance(60_000);
+	const calls: string[] = [];
+	const result = await autoIndex({ cwd: project, env: {}, reason: "startup", exists, lock, timeoutMs: LONG_TIMEOUT_MS, run: async (a) => { calls.push(a[0]); return true; } });
+	assert.deepEqual(calls, ["init"], "the dead owner's lock was recovered");
+	assert.deepEqual(result, { action: "init", ok: true });
+});
+
 // --- Real CodeGraph CLI: the promises, observed on disk and through the CLI. ---
 
 const hasCommand = (command: string) => spawnSync(command, ["--version"], { shell: true, stdio: "ignore" }).status === 0;
@@ -609,8 +782,10 @@ function project(files: Record<string, string>, git: boolean): string {
 	return dir;
 }
 
-const real = (cwd: string, reason: "startup" | "new" = "startup") =>
-	autoIndex({ cwd, env: {}, reason, exists: existsSync, run: runCodegraph });
+// Without a lock this helper models a session that does no coordination at all; a test that claims to observe two
+// sessions racing must pass `lock: realInitLock`, as the extension does (extensions/index.ts wires realInitLock).
+const real = (cwd: string, reason: "startup" | "new" = "startup", lock?: InitLock) =>
+	autoIndex({ cwd, env: {}, reason, exists: existsSync, run: runCodegraph, ...(lock !== undefined ? { lock } : {}) });
 
 test("S12 real: git + package.json and no index -> init builds .codegraph with a database", { skip: !REAL }, async () => {
 	const dir = project({ "package.json": "{}", "src/a.ts": "export function realInitFn(){return 1}\n" }, true);
@@ -679,10 +854,10 @@ test("S16 real: two sessions starting an init at the same moment both end well a
 		for (let i = 0; i < 40; i++) files[`src/f${i}.ts`] = `export function raceFn${i}(){return ${i}}
 `;
 		const dir = project(files, true);
-		// A hair apart, not at the very same instant: two inits started at the same instant can hang inside CodeGraph itself.
-		const first = real(dir);
-		const second = new Promise((resolve) => setTimeout(resolve, 300)).then(() => real(dir));
-		const results = await Promise.all([first, second]);
+		// The package lock is what makes this deterministic: the atomic acquisition lets one session run the init while
+		// the other joins it. Without it both sessions spawn `codegraph init` on a project that has no index yet, the
+		// loser's CLI can fail, and the join probe below can sample between its exit and the winner's lock file.
+		const results = await Promise.all([real(dir, "startup", realInitLock), real(dir, "startup", realInitLock)]);
 		assert.deepEqual(results.map((result) => result.ok), [true, true], `round ${round}: ${JSON.stringify(results)}`);
 		assert.ok(existsSync(join(dir, ".codegraph", "codegraph.db")));
 		const status = spawnSync("codegraph", ["status"], { cwd: dir, shell: true, encoding: "utf8" }).stdout;

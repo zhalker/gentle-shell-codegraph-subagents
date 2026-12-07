@@ -10,6 +10,7 @@ import {
 	DEFAULT_CONFIG,
 	GLOBAL_CONFIG_FILENAME,
 	LOCAL_CONFIG_FILENAME,
+	MAX_TIMEOUT_MINUTES,
 	POLICY_CONFIG_FILENAME,
 	defaultConfigPaths,
 	localConfigPath,
@@ -99,6 +100,82 @@ test("timeoutMinutes must be a positive integer; anything else is rejected and o
 		assert.ok(errors.some((e) => e.includes("timeoutMinutes")), `no error for timeout=${String(bad)}`);
 	}
 	assert.equal(parseConfig({ initialization: { timeoutMinutes: 120 } }).config.initialization?.timeoutMinutes, 120);
+});
+
+/** The largest accepted timeoutMinutes: its milliseconds plus the lock's 60 000 ms margin stay a safe integer. */
+const MAX_MINUTES = 150_119_987_578;
+const timeoutError = (shown: string) => `codegraph.initialization.timeoutMinutes must be a positive integer no greater than 150119987578, got ${shown}`;
+
+test("T2: the timeoutMinutes maximum is floor((MAX_SAFE_INTEGER - 60000) / 60000), so its milliseconds and the lock margin stay exact", () => {
+	assert.equal(MAX_TIMEOUT_MINUTES, MAX_MINUTES);
+	assert.equal(MAX_MINUTES, Math.floor((Number.MAX_SAFE_INTEGER - 60_000) / 60_000));
+	assert.equal(MAX_MINUTES * 60_000, 9_007_199_254_680_000);
+	assert.equal(Number.isSafeInteger(MAX_MINUTES * 60_000 + 60_000), true);
+	assert.equal(Number.isSafeInteger((MAX_MINUTES + 1) * 60_000 + 60_000), false);
+});
+
+test("T2: timeoutMinutes around Node's single-timer limit (35791/35792 minutes) and up to the maximum stays accepted without errors", () => {
+	for (const minutes of [35_791, 35_792, 100_000, 525_600, 525_601, MAX_MINUTES]) {
+		const { config, errors } = parseConfig({ initialization: { timeoutMinutes: minutes } });
+		assert.equal(config.initialization?.timeoutMinutes, minutes);
+		assert.deepEqual(errors, []);
+	}
+});
+
+test("T2: timeoutMinutes above the maximum, up to values whose milliseconds overflow, is rejected with the exact error", () => {
+	const cases: [number, string][] = [
+		[MAX_MINUTES + 1, "150119987579"],
+		[Number.MAX_SAFE_INTEGER, "9007199254740991"],
+		[1e300, "1e+300"],
+		[Number.MAX_VALUE, "1.7976931348623157e+308"],
+	];
+	for (const [minutes, shown] of cases) {
+		const { config, errors } = parseConfig({ initialization: { timeoutMinutes: minutes } });
+		assert.equal(config.initialization?.timeoutMinutes, undefined, `timeout=${shown} must be rejected`);
+		assert.deepEqual(errors, [timeoutError(shown)]);
+	}
+	// The rejected values are the ones whose milliseconds are no longer exact, or not even finite.
+	assert.equal(Number.isFinite(Number.MAX_VALUE * 60_000), false);
+	assert.equal(Number.isSafeInteger(1e300 * 60_000), false);
+	assert.equal(Number.isSafeInteger(Number.MAX_SAFE_INTEGER * 60_000), false);
+});
+
+test("T2: an out-of-range timeoutMinutes falls back to the default in global, to the lower layer in local, and fails closed in the policy", () => {
+	const project = temp("pcs-timeout-max-");
+	const error = (layer: string, shown: string) => `${layer}: ${timeoutError(shown)}`;
+
+	const none = resolveConfig(project, {});
+	assert.equal(none.enabled, true);
+	assert.equal(none.initialization.timeoutMinutes, 10);
+	assert.deepEqual(none.errors, []);
+
+	const globalOnly = resolveConfig(project, { global: { codegraph: { initialization: { timeoutMinutes: 1e300 } } } });
+	assert.equal(globalOnly.enabled, true);
+	assert.equal(globalOnly.disabledBy, undefined);
+	assert.equal(globalOnly.initialization.timeoutMinutes, 10);
+	assert.deepEqual(globalOnly.errors, [error("global", "1e+300")]);
+
+	const localOver = resolveConfig(project, {
+		global: { codegraph: { initialization: { timeoutMinutes: MAX_MINUTES } } },
+		local: { initialization: { timeoutMinutes: MAX_MINUTES + 1 } },
+	});
+	assert.equal(localOver.enabled, true);
+	assert.equal(localOver.initialization.timeoutMinutes, MAX_MINUTES);
+	assert.deepEqual(localOver.errors, [error("local", "150119987579")]);
+
+	const policy = resolveConfig(project, {
+		global: { codegraph: { initialization: { timeoutMinutes: 30 } } },
+		policy: { codegraph: { initialization: { timeoutMinutes: MAX_MINUTES + 1 } } },
+	});
+	assert.equal(policy.enabled, false);
+	assert.equal(policy.disabledBy, "policy");
+	assert.equal(policy.initialization.timeoutMinutes, 30);
+	assert.deepEqual(policy.errors, [error("policy", "150119987579")]);
+
+	const policyMax = resolveConfig(project, { policy: { codegraph: { initialization: { timeoutMinutes: MAX_MINUTES } } } });
+	assert.equal(policyMax.enabled, true);
+	assert.equal(policyMax.initialization.timeoutMinutes, MAX_MINUTES);
+	assert.deepEqual(policyMax.errors, []);
 });
 
 test("scalar precedence is policy over local over global over default", () => {

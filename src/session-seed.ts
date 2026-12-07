@@ -27,6 +27,16 @@ export interface SessionSeedInput {
 	 */
 	run?(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/**
+	 * Resolves the index policy for one project root (the main checkout on the first call, each worktree root
+	 * after). A disabled, excluded or unreadable parent withholds every worktree; the destination worktree's own
+	 * disable or askBeforeFirstIndex withholds it, before any lock, copy or sync: a background seed has no UI to
+	 * ask, and being unable to ask is never consent. The parent's askBeforeFirstIndex does not apply: the seed
+	 * copies the parent's existing index, so it is never the parent's first index. Absent means no policy check
+	 * (the unit tests without config), which keeps the previous seed-everything behavior for callers that have
+	 * not adopted the policy yet.
+	 */
+	worktreePolicy?(root: string): { enabled: boolean; disabledBy?: string; errors: string[]; initialization: { askBeforeFirstIndex: boolean } };
+	/**
 	 * The package's index lock, so the seed copy plus its sync never overlaps another session's init or sync on
 	 * the same worktree. Absent means no coordination (the unit tests, and any caller that seeds without a lock);
 	 * the failure cleanup below does not depend on it.
@@ -61,11 +71,41 @@ export async function seedSessionWorktrees(input: SessionSeedInput): Promise<Ses
 	try {
 		const mainIndex = join(input.cwd, ".codegraph", "codegraph.db");
 		if (!input.exists(mainIndex) || input.sourceBusy?.(input.cwd) === true) return { seeded: [], skipped: [{ worktree: input.cwd, reason: "the session's own index is missing or being written" }] };
+		// The index policy is read per root before any lock, copy or sync (S10). The failure shape is any config
+		// that cannot be resolved without error (a malformed managed policy, for example): resolveConfig surfaces
+		// read/parse problems in `errors`, and a caller-supplied policy may throw — both withhold the root.
+		type RootPolicy = { allowed: boolean | undefined; reason: string };
+		// Consent is the destination's alone: the parent is already indexed (it is the seed source), so its
+		// askBeforeFirstIndex never asks about this seed; only its disable or config error gates the worktrees.
+		const decide: (root: string, askConsent: boolean) => RootPolicy = input.worktreePolicy === undefined
+			? () => ({ allowed: undefined, reason: "no policy" })
+			: (root, askConsent) => {
+				let config;
+				try {
+					config = input.worktreePolicy!(root);
+				} catch (error) {
+					return { allowed: false, reason: `config error: ${error instanceof Error ? error.message : String(error)}` };
+				}
+				if (config.errors.length > 0) return { allowed: false, reason: `config error: ${config.errors[0]}` };
+				if (!config.enabled) return { allowed: false, reason: config.disabledBy ?? "configuration" };
+				if (askConsent && config.initialization.askBeforeFirstIndex) return { allowed: false, reason: "needs-consent" };
+				return { allowed: true, reason: "allowed" };
+			};
+		const reported = (disallowed: { reason: string }): string =>
+			disallowed.reason === "needs-consent" || disallowed.reason === "no policy"
+				? disallowed.reason
+				: "parent-disabled";
 		const result: SessionSeedResult = { seeded: [], skipped: [] };
 		for (const root of siblingWorktrees(input.cwd)) {
 			try {
 				const wt = worktreeOf(root);
 				if (!wt.worktree) continue;
+				// Per-root policy first: a withheld root is skipped without touching the main index's source lock.
+				// The parent's disable yields `parent-disabled`, the worktree's own disable `worktree-disabled`.
+				const parentPolicy = decide(wt.commonRoot, false);
+				if (parentPolicy.allowed === false) { result.skipped.push({ worktree: root, reason: `the index policy withholds automatic seeding: ${reported(parentPolicy)}` }); continue; }
+				const ownPolicy = decide(root, true);
+				if (ownPolicy.allowed === false) { result.skipped.push({ worktree: root, reason: `the index policy withholds automatic seeding: ${reported(ownPolicy).replace("parent-disabled", "worktree-disabled")}` }); continue; }
 				if (input.exists(join(root, ".codegraph"))) { result.skipped.push({ worktree: root, reason: "already has an index" }); continue; }
 				// One index writer per worktree at a time: the copy plus its sync hold the package's lock, exactly as
 				// an init or reindex does, so this never overlaps another session's work on the same tree.

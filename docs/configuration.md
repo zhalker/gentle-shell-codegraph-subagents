@@ -1,10 +1,8 @@
 # Configuration
 
 The CodeGraph index policy is driven by three JSON configuration layers, resolved for each project the
-package sees. This PR adds the resolution layer: `src/config.ts` supplies the schema, validation,
-precedence and normalization. The runtime wiring — startup, compaction, the explorer prefetch and the
-`/codegraph` command that reads and writes the local file — lands in the next chain slice and is pending
-in this revision. The schema, precedence and file locations below are the contract that wiring follows.
+package sees. `src/config.ts` supplies the schema, validation, precedence and normalization. Runtime wiring
+applies the policy to startup, compaction, explorer prefetch and the `/codegraph` command.
 
 ## Schema
 
@@ -34,7 +32,7 @@ A project's local file can be as small as `{ "enabled": false }`.
 | `codegraph.enabled` | Whether automatic indexing may run at all | `true` |
 | `codegraph.excludedProjects` | Project paths where CodeGraph must not be used, even without an index | `[]` |
 | `codegraph.initialization.askBeforeFirstIndex` | Ask the user before the first index of a project | `false` |
-| `codegraph.initialization.timeoutMinutes` | How long an initialization may run before it is considered stuck | `10` |
+| `codegraph.initialization.timeoutMinutes` | How long an initialization, or a full rebuild (startup or compaction), may run before it is considered stuck; a plain sync keeps its own two-minute timeout. A positive integer from `1` to `150119987578`, honored as written, including values above 35791 minutes (Node's single-timer limit of about 24.8 days) | `10` |
 | `codegraph.sync.rebuildOnOutdatedEngineWarning` | Rebuild after the stale-engine warning instead of syncing | `true` |
 
 The defaults are exactly the current behavior: enabled, no exclusions, no prompt, ten-minute timeout. The
@@ -76,27 +74,28 @@ Windows, the trailing separator removed, and a mapped drive (`Y:\...`) unified w
 An invalid value is reported and ignored, so a lower layer or the default fills that field — except in the
 managed policy, where any validation error fails closed (see above), because a typo in a mandatory
 restriction must never relax it. `timeoutMinutes`
-must be a positive integer; `enabled`, `askBeforeFirstIndex` and `rebuildOnOutdatedEngineWarning` must be
-booleans; `excludedProjects` must be an array of non-empty strings. Unknown keys are ignored so newer fields
+must be a positive integer no greater than `150119987578`; anything else is reported as
+`codegraph.initialization.timeoutMinutes must be a positive integer no greater than 150119987578, got <value>`.
+The maximum is `floor((Number.MAX_SAFE_INTEGER - 60000) / 60000)`: the largest timeout whose milliseconds, plus
+the init lock's one-minute margin, stay an exact safe integer; a larger value could lose precision or become
+infinite once converted. A timeout longer than one Node timer can
+hold (above 35791 minutes) is waited out in steps instead of expiring after 1 ms. `enabled`,
+`askBeforeFirstIndex` and `rebuildOnOutdatedEngineWarning` must be booleans; `excludedProjects` must be an array of non-empty strings. Unknown keys are ignored so newer fields
 do not break older packages. `readConfigFile` distinguishes a missing file (ENOENT) from a present-but-bad
 one, and the policy layer turns the latter into a fail-closed disable (see above).
 
 ## Gating
 
-`enabled: false` (or a project matched by an exclusion) will stop the extension's automatic CodeGraph work for
+`enabled: false` (or a project matched by an exclusion) stops the extension's automatic CodeGraph work for
 that project: no session-start sync or init, no compaction sync, no explorer prefetch and no first-prompt
-index notice; the gate will run before any process is spawned. This wiring lands with the next chain slice:
-this revision ships the resolution layer only. A disabled project keeps its index on disk;
+index notice. The gate runs before any process is spawned. A disabled project keeps its index on disk;
 disabling never deletes `.codegraph/`.
 
-When `askBeforeFirstIndex` is true and the project has no index, the extension will ask for explicit consent
-before the first index (wiring pending, as above). Without an interactive session there is no way to ask, so
+When `askBeforeFirstIndex` is true and the project has no index, the extension asks for explicit consent
+before the first index. Without an interactive session there is no way to ask, so
 nothing starts (fail closed). A sync of an already-indexed project never asks, whatever this flag says.
 
-## Commands (planned)
-
-These commands do not exist yet in this revision; they land with the wiring slice. They are specified here
-so the contract is reviewable before the wiring exists.
+## Commands
 
 - `/codegraph enable` will write `{ "enabled": true }` into the project's local file, re-enabling automatic
   indexing for this project (this overrides a global exclusion, but never a managed policy).
@@ -106,16 +105,25 @@ so the contract is reviewable before the wiring exists.
   number of excluded projects, whether the first index asks first, the timeout and the rebuild flag, plus any
   advisory errors.
 
-A local `enable` will not be able to override a managed policy: when the policy still disables the project,
-the command will save the preference but report that the policy wins rather than claiming success.
+Neither command can override a managed policy: when the policy still disables the project after an `enable`
+(policy `enabled: false`, a policy exclusion or an unreadable policy), or still enables it after a `disable`
+(policy `enabled: true`), the command saves the preference but reports that the policy wins rather than
+claiming success:
+
+- ``saved `enabled: true` locally, but a managed policy still disables CodeGraph for this project.``
+- ``saved `enabled: false` locally, but a managed policy still enables CodeGraph for this project.``
 
 ## Worktrees
 
 A linked worktree resolves its own config (its own local file, else global, else default). A disabled main
 project prevents automatic index/seed in every worktree regardless of the worktree's own config; an enabled
-parent hands the decision to the worktree. When asking before the first index is enabled, the automatic
-operation is always withheld (`needs-consent`): being able to ask is not consent, so nothing starts until the
-extension obtains an explicit consent.
+parent hands the decision to the worktree. Background seeding and child sessions withhold a first index when
+consent is required (`needs-consent`); a parent session can request explicit consent for its own worktree.
+
+The compaction sync of an already-indexed worktree follows the same inheritance: a disabled or excluded main
+project starts no sync and no stale-engine rebuild in the worktree, even when the worktree's own config enables
+CodeGraph. Under an enabled main project the worktree's own policy decides, and its rebuild flag and timeout are
+the ones used. A config or worktree lookup that fails starts nothing (fail closed).
 
 ## File locations
 
@@ -129,10 +137,8 @@ These paths are exported by `src/config.ts` (`defaultConfigPaths`, `localConfigP
 
 ## Scope and limitations
 
-This revision ships only the resolution layer in `src/config.ts` and its tests; docs describe the contract
-that the pending wiring follows and any future-tense sections above name wiring or commands that do not exist
-yet in this revision. The per-root seeding gate at session start (`src/session-seed.ts`) arrives with the
-chain's seeding-gate slice (#18). A subagent child handed its own linked worktree as `workspace_root` still
-prepares an index for it through `prepareProject` without consulting this policy; that path is documented in
-`docs/known-limits.md`. The policy also does not claim control of an independently configured CodeGraph MCP
-server, another tool, or another machine — those writers and readers are outside this package's coordination.
+The extension applies the policy to startup, compaction, prefetch and worktree seeding. A session or child in
+a linked worktree checks both the main checkout's policy and its own before preparing an index or requesting a
+compaction sync; a first index requiring consent is withheld in a child session. The policy does not claim control of an independently
+configured CodeGraph MCP server, another tool, or another machine — those writers and readers are outside
+this package's coordination.

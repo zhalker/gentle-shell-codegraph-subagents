@@ -219,6 +219,12 @@ export interface AutoIndexInput {
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
 	rebuildOnOutdatedEngine?: boolean;
+	/**
+	 * How long an init or full rebuild may run before its process is killed (the resolved
+	 * `initialization.timeoutMinutes` in milliseconds). Absent means the 10-minute default (`INIT_TIMEOUT_MS`),
+	 * which is what the config default resolves to.
+	 */
+	timeoutMs?: number;
 	/** Whether CodeGraph would warn that this index was built by an older engine; absent means no check (the unit tests). */
 	staleEngine?(cwd: string): Promise<boolean>;
 }
@@ -333,7 +339,9 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			if (outcome.status === "queued") return { action, ok: true, queued: true };
 			return { action, ok: false, unavailable: true };
 		}
-		const attempt = input.lock?.acquire(input.cwd);
+		// The lock is trusted as long as the init may run: a longer configured timeout must not let it expire mid-init.
+		const initTimeoutMs = input.timeoutMs ?? INIT_TIMEOUT_MS;
+		const attempt = input.lock?.acquire(input.cwd, { timeoutMs: initTimeoutMs });
 		if (attempt?.status === "busy") return { action, ok: true, joined: true };
 		const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 		try {
@@ -343,7 +351,7 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			}
 			announce();
 			// The lock records the pid of the init, so it stays held while that process lives, even after this session.
-			const initialised = await input.run(["init", "-y"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => adopt(pid, options));
+			const initialised = await input.run(["init", "-y"], input.cwd, initTimeoutMs, (pid, options) => adopt(pid, options));
 			if (!initialised && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
 				// CodeGraph's own lock still names a live init: another party is building this index, not this session.
 				return { action, ok: true, joined: true };
@@ -382,6 +390,9 @@ function defaultCopySeed(from: string, to: string): boolean {
 /** What one coordinated sync attempt needs: the project, the package's index lock and the way to run the CLI. */
 export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run">;
 
+/** What one coordinated rebuild attempt needs: a sync attempt's input plus the init/rebuild timeout (absent: `INIT_TIMEOUT_MS`). */
+export type RebuildAttemptInput = SyncAttemptInput & Pick<AutoIndexInput, "timeoutMs">;
+
 /**
  * One sync attempt under the coordination. It takes the package's index lock for the whole run, so an init can
  * never begin in the middle of a sync: the lock is taken, not merely observed, which is what closes the window
@@ -410,13 +421,15 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
  * lock, because a rebuild rewrites the whole index like an init, so the explorer's prefetch is skipped during it.
  * `onRun`, when given, fires after the lock is taken and before the command, only when this attempt really runs.
  */
-export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
-	const attempt = input.lock?.acquire(input.cwd);
+export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
+	// The lock is trusted as long as the rebuild may run: a longer configured timeout must not let it expire mid-run.
+	const rebuildTimeoutMs = input.timeoutMs ?? INIT_TIMEOUT_MS;
+	const attempt = input.lock?.acquire(input.cwd, { timeoutMs: rebuildTimeoutMs });
 	if (attempt?.status === "busy") return { ran: false };
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
 		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
-		const ok = await input.run(["index", "-q"], input.cwd, INIT_TIMEOUT_MS, (pid, options) => {
+		const ok = await input.run(["index", "-q"], input.cwd, rebuildTimeoutMs, (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
 		});
@@ -431,6 +444,11 @@ export async function runRebuildAttempt(input: SyncAttemptInput, onSpawn: SyncSp
 
 /** How long a killed init may take to be gone before the timeout is reported anyway. */
 const KILL_WAIT_MS = 10_000;
+/**
+ * The longest delay one Node timer holds (2^31-1 ms, about 24.8 days, i.e. 35791 whole minutes). A longer delay
+ * is not honored: Node warns (TimeoutOverflowWarning) and fires it after 1 ms, which would kill the writer at once.
+ */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * Runs the codegraph CLI with fixed arguments for the project in `cwd`. It runs from
@@ -469,11 +487,20 @@ export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onS
 		if (child.pid !== undefined) {
 			try { onSpawn?.(child.pid, { proxy: shelled }); } catch { /* recording the pid is never worth failing the init */ }
 		}
-		timer = setTimeout(() => {
+		const expire = () => {
 			killTree(child.pid, child);
 			// A killed init may still be closing; the lock lookup waits for it, up to a point.
 			grace = setTimeout(() => finish(false), KILL_WAIT_MS);
-		}, timeoutMs);
+		};
+		// A configured timeout longer than one timer can hold is waited out in steps of the longest one, so any
+		// accepted `timeoutMinutes` is honored as written instead of firing after 1 ms. `finish` clears whichever
+		// step is pending, so a finished writer stops the chain.
+		const arm = (remaining: number) => {
+			timer = remaining > MAX_TIMER_MS
+				? setTimeout(() => arm(remaining - MAX_TIMER_MS), MAX_TIMER_MS)
+				: setTimeout(expire, remaining);
+		};
+		arm(timeoutMs);
 		child.on("error", () => finish(false));
 		child.on("close", (code) => finish(code === 0));
 	});
