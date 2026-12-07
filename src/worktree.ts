@@ -67,10 +67,12 @@ function statIfPresent(path: string): ReturnType<typeof statSync> | undefined {
 /**
  * The strict form of {@link worktreeOf} for policy gates: it gives the same answer whenever the answer is
  * confirmed, and throws whenever it is not. No `.git` at all and a `.git` directory (an ordinary repository) are
- * confirmed non-worktrees, as is a `.git` pointer to an existing gitdir that lives under no repository's `.git`
- * directory (a checkout made with `--separate-git-dir`). A linked worktree resolves to its common root. A `.git`
+ * confirmed non-worktrees, as is a `.git` pointer to a gitdir without a `commondir` file (a checkout made with
+ * `--separate-git-dir`, or a submodule whose gitdir lives under the superproject's `.git/modules`): that checkout is
+ * its own project. A linked worktree (a gitdir with `commondir`) resolves to its common root. A `.git`
  * entry that cannot be stat'ed or read (including a dangling `.git` symlink or junction, which is present, not
- * absent), a pointer without a `gitdir:` line, and a pointer to a missing gitdir are failed lookups: the main checkout cannot be identified, so a caller gating on its policy must fail closed rather
+ * absent), a pointer without a `gitdir:` line, and a pointer to a gitdir that is missing or is not a directory (a
+ * link is followed) are failed lookups: the main checkout cannot be identified, so a caller gating on its policy must fail closed rather
  * than treat the directory as an ordinary project. So is a linked worktree (a gitdir with a `commondir` file) whose
  * repository is a non-bare store other than a checkout's `.git` directory (`git init --separate-git-dir`): nothing on
  * disk names its main checkout, and git itself lists the store as the main worktree. A `commondir` or repository
@@ -97,8 +99,12 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
 		throw new Error(`cannot resolve the .git pointer at ${dotGit}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 	if (target === undefined) throw new Error(`the .git pointer at ${dotGit} names a missing gitdir ${gitdir}`);
+	if (!target.isDirectory()) throw new Error(`the .git pointer at ${dotGit} names a gitdir that is not a directory: ${gitdir}`);
 	const commonDir = linkedCommonDir(gitdir);
-	if (commonDir !== undefined && basename(commonDir) !== ".git" && !isBareRepository(commonDir)) {
+	// Only a linked worktree's gitdir has `commondir`; without it (a separate git dir, a submodule) the checkout is its
+	// own repository, whatever checkout its gitdir happens to live in.
+	if (commonDir === undefined) return { worktree: false };
+	if (basename(commonDir) !== ".git" && !isBareRepository(commonDir)) {
 		throw new Error(`the .git pointer at ${dotGit} names a linked worktree of ${commonDir}, whose main checkout cannot be identified`);
 	}
 	// The worktree gitdir is <commonRoot>/.git/worktrees/<name>; walk up to the .git directory itself.
@@ -155,7 +161,8 @@ function isBareRepository(commonDir: string): boolean {
 		if (!inCore) continue;
 		const entry = /^bare\s*(?:=\s*([^;#]*))?(?:[;#].*)?$/i.exec(line);
 		if (!entry) continue;
-		const value = entry[1] === undefined ? "true" : entry[1].trim().toLowerCase();
+		// Like git, one pair of enclosing double quotes is not part of the value: `bare = "true"` is true.
+		const value = entry[1] === undefined ? "true" : entry[1].trim().replace(/^"(.*)"$/, "$1").toLowerCase();
 		bare = value === "true" || value === "yes" || value === "on" || value === "1";
 	}
 	return bare;

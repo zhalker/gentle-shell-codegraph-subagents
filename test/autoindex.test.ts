@@ -1,9 +1,9 @@
 import { after, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { autoIndex, codegraphWritingIndex, planIndexAction, runCodegraph, runRebuildAttempt, runSyncAttempt } from "../src/autoindex.ts";
 import { LOCK_MAX_AGE_MS, isInitLocked, isInitRunning, realInitLock, tryAcquireInitLock, type InitLock } from "../src/initlock.ts";
 
@@ -251,13 +251,28 @@ test("S18: CodeGraph's own lock names the process writing the index, and counts 
 	assert.equal(codegraphWritingIndex(join(dir, "nowhere")), false);
 });
 
+/**
+ * Puts a fake `codegraph` in `dir` that runs `dir/fake.js` with node: the `.cmd` shim cmd.exe resolves on Windows, an
+ * executable shell script elsewhere (where `codegraphSpawn` runs a bare `codegraph` without a shell).
+ */
+function installFakeCodegraph(dir: string): void {
+	if (process.platform === "win32") {
+		writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+		return;
+	}
+	const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+	const shim = join(dir, "codegraph");
+	writeFileSync(shim, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(dir, "fake.js"))} "$@"\n`);
+	chmodSync(shim, 0o755);
+}
+
 test("S18: a timed-out runCodegraph resolves only once the killed process is gone", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pcs-kill-"));
 	const pidFile = join(dir, "fake.pid");
 	writeFileSync(join(dir, "fake.js"), `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetTimeout(() => {}, 120000);\n`);
-	writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+	installFakeCodegraph(dir);
 	const oldPath = process.env.PATH ?? "";
-	process.env.PATH = `${dir};${oldPath}`;
+	process.env.PATH = `${dir}${delimiter}${oldPath}`;
 	try {
 		const started = Date.now();
 		let spawned: { pid: number; proxy?: boolean } | undefined;
@@ -281,9 +296,9 @@ test("S18: a timed-out runCodegraph resolves only once the killed process is gon
 async function runFakeWithTimeout(timeoutMs: number, runForMs: number): Promise<{ ok: boolean; overflow: string[] }> {
 	const dir = mkdtempSync(join(tmpdir(), "pcs-long-timeout-"));
 	writeFileSync(join(dir, "fake.js"), `setTimeout(() => process.exit(0), ${runForMs});\n`);
-	writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+	installFakeCodegraph(dir);
 	const oldPath = process.env.PATH ?? "";
-	process.env.PATH = `${dir};${oldPath}`;
+	process.env.PATH = `${dir}${delimiter}${oldPath}`;
 	const overflow: string[] = [];
 	const onWarning = (warning: Error) => { if (warning.name === "TimeoutOverflowWarning") overflow.push(warning.message); };
 	process.on("warning", onWarning);
@@ -321,9 +336,9 @@ test("T2: a long configured timeout expires exactly at its deadline, not before 
 		const timeoutMs = minutes * 60_000;
 		const dir = mkdtempSync(join(tmpdir(), "pcs-deadline-"));
 		writeFileSync(join(dir, "fake.js"), "setTimeout(() => {}, 120000);\n");
-		writeFileSync(join(dir, "codegraph.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0fake.js" %*\r\n`);
+		installFakeCodegraph(dir);
 		const oldPath = process.env.PATH ?? "";
-		process.env.PATH = `${dir};${oldPath}`;
+		process.env.PATH = `${dir}${delimiter}${oldPath}`;
 		mock.timers.enable({ apis: ["setTimeout"] });
 		try {
 			let outcome: boolean | undefined;
