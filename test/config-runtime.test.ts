@@ -1162,6 +1162,40 @@ test("a linked worktree of a bare repository keeps its own gate at startup and c
 	assert.equal(readFileSync(seededDb(worktree), "utf8"), "worktree index", "disabling never deletes the index");
 });
 
+test("an indexed submodule checkout is its own project, not a worktree of its superproject: a disabled superproject does not withhold it at startup or compaction (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const base = temp("pcs-rt-sub-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const source = join(base, "source");
+	mkdirSync(source);
+	git(source, ["init", "-q"]);
+	writeFileSync(join(source, "file.txt"), "x\n");
+	git(source, ["add", "file.txt"]);
+	git(source, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const repo = join(base, "super");
+	mkdirSync(repo);
+	git(repo, ["init", "-q"]);
+	// The submodule's gitdir lives under the superproject's .git/modules and has no `commondir`.
+	git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub"]);
+	const submodule = join(repo, "sub");
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "main index");
+	indexWorktree(submodule);
+	write(localPath(repo), { enabled: false });
+	write(localPath(submodule), { enabled: true });
+	const started = await startAsParent(submodule, home.dir);
+	assert.equal(started.started, true);
+	assert.deepEqual(started.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
+	assert.deepEqual(started.said, []);
+	assert.deepEqual(started.runs, [["sync", "-q"]]);
+	const compacted = await compactIn(submodule, home.dir, t);
+	assert.equal(compacted.started, true);
+	assert.deepEqual(compacted.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
+	assert.deepEqual(compacted.outcomes, ["synced"]);
+	assert.equal(readFileSync(seededDb(submodule), "utf8"), "worktree index", "the submodule keeps its own index");
+	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the superproject index is never deleted");
+});
+
 // --- Known limitation (docs/known-limits.md): a separate store named `.git` follows git's own attribution (S4, S10) ---
 // With `git init --separate-git-dir <other>/.git`, git lists `<other>` as the main worktree and nothing on disk names
 // the real main checkout, so both production gates check `<other>`'s policy: a disable in the real main checkout does
