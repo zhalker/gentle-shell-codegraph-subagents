@@ -343,7 +343,7 @@ test("lookupWorktree: a submodule checkout (gitdir under .git/modules, no common
 	const outer = join(base, "outer");
 	committedRepo(outer);
 	gitIn(outer, "submodule", "add", "-q", source, "sub");
-	assert.deepEqual(lookupWorktree(join(outer, "sub")), { worktree: false });
+	assert.deepEqual(lookupWorktree(join(outer, "sub")), { worktree: true, commonRoot: outer }, "its enclosing checkout governs it, and can only withhold indexing");
 	assert.deepEqual(lookupWorktree(outer), { worktree: false }, "the superproject stays an ordinary repository");
 });
 

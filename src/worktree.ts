@@ -103,7 +103,13 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
 	const commonDir = linkedCommonDir(gitdir);
 	// Only a linked worktree's gitdir has `commondir`; without it (a separate git dir, a submodule) the checkout is its
 	// own repository, whatever checkout its gitdir happens to live in.
-	if (commonDir === undefined) return { worktree: false };
+	if (commonDir === undefined) {
+		// A submodule is not a linked worktree, but its enclosing checkout still governs it: reporting that checkout as
+		// the common root lets the existing gates withhold indexing. An enclosing checkout can only withhold, never
+		// grant, so the submodule keeps its own policy for everything else.
+		const enclosing = enclosingCheckout(gitdir);
+		return enclosing === undefined ? { worktree: false } : { worktree: true, commonRoot: enclosing };
+	}
 	if (basename(commonDir) !== ".git" && !isBareRepository(commonDir)) {
 		throw new Error(`the .git pointer at ${dotGit} names a linked worktree of ${commonDir}, whose main checkout cannot be identified`);
 	}
@@ -116,6 +122,18 @@ export function lookupWorktree(cwd: string): WorktreeInfo {
 		if (parent === dir) return { worktree: false };
 		dir = parent;
 	}
+}
+
+/**
+ * The ordinary checkout a submodule's gitdir belongs to (`<root>/.git/modules/<name>`), or undefined for any other
+ * gitdir without a `commondir` (a `--separate-git-dir` checkout), which names no enclosing checkout here.
+ */
+function enclosingCheckout(gitdir: string): string | undefined {
+	const path = resolve(gitdir);
+	const at = path.search(/[\\/]\.git[\\/]modules[\\/]/i);
+	if (at <= 0) return undefined;
+	const root = path.slice(0, at);
+	return statIfPresent(join(root, ".git"))?.isDirectory() ? root : undefined;
 }
 
 /**

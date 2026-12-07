@@ -1162,7 +1162,7 @@ test("a linked worktree of a bare repository keeps its own gate at startup and c
 	assert.equal(readFileSync(seededDb(worktree), "utf8"), "worktree index", "disabling never deletes the index");
 });
 
-test("an indexed submodule checkout is its own project, not a worktree of its superproject: a disabled superproject does not withhold it at startup or compaction (S4, S10)", async (t) => {
+test("an indexed submodule checkout is its own project, but a disabled superproject withholds it at startup and compaction (S4, S10)", async (t) => {
 	const home = tempConfigHome(t);
 	const base = temp("pcs-rt-sub-");
 	t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -1184,15 +1184,13 @@ test("an indexed submodule checkout is its own project, not a worktree of its su
 	write(localPath(repo), { enabled: false });
 	write(localPath(submodule), { enabled: true });
 	const started = await startAsParent(submodule, home.dir);
-	assert.equal(started.started, true);
-	assert.deepEqual(started.prepared, [{ rebuildOnOutdatedEngine: true, timeoutMs: 10 * 60_000 }]);
-	assert.deepEqual(started.said, []);
-	assert.deepEqual(started.runs, [["sync", "-q"]]);
+	assert.equal(started.started, false, "a disabled enclosing checkout withholds the submodule");
+	assert.deepEqual(started.prepared, []);
+	assert.deepEqual(started.runs, []);
 	const compacted = await compactIn(submodule, home.dir, t);
-	assert.equal(compacted.started, true);
-	assert.deepEqual(compacted.runs, [{ args: ["sync", "-q"], timeoutMs: 2 * 60_000 }]);
-	assert.deepEqual(compacted.outcomes, ["synced"]);
-	assert.equal(readFileSync(seededDb(submodule), "utf8"), "worktree index", "the submodule keeps its own index");
+	assert.equal(compacted.started, false);
+	assert.deepEqual(compacted.runs, []);
+	assert.equal(readFileSync(seededDb(submodule), "utf8"), "worktree index", "withholding never deletes the submodule index");
 	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the superproject index is never deleted");
 });
 
