@@ -60,7 +60,9 @@ is malformed, or that parses but holds invalid values, disables the project (`di
 of being trusted, so a broken mandatory policy can never permit initialization it meant to restrict. Only a
 genuinely missing policy file (ENOENT) is no policy at all and falls back normally; an empty file counts as
 missing. Global and local files are advisory:
-a read, parse or validation error there is surfaced in the resolution's `errors` but never blocks.
+a read, parse or validation error there is surfaced in the resolution's `errors` but never blocks startup,
+compaction or the prefetch. One exception: the background seeding of a session's sibling worktrees withholds a root
+whose resolution carries any error, because it copies an index into that worktree instead of reading it.
 
 ## Path normalization
 
