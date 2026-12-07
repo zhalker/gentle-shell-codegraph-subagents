@@ -347,6 +347,20 @@ test("lookupWorktree: a submodule checkout (gitdir under .git/modules, no common
 	assert.deepEqual(lookupWorktree(outer), { worktree: false }, "the superproject stays an ordinary repository");
 });
 
+test("lookupWorktree: a submodule inside a linked superproject worktree is governed by the main checkout", (t) => {
+	const base = scratch();
+	cleanup(t, base);
+	const source = join(base, "source");
+	committedRepo(source);
+	const outer = join(base, "outer");
+	committedRepo(outer);
+	const worktree = join(base, "super-wt");
+	gitIn(outer, "worktree", "add", "-q", worktree, "-b", "wt-branch");
+	// Git stores this gitdir at <outer>/.git/worktrees/<name>/modules/sub, with no `commondir` of its own.
+	gitIn(worktree, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub");
+	assert.deepEqual(lookupWorktree(join(worktree, "sub")), { worktree: true, commonRoot: outer }, "the main checkout governs a submodule of a linked worktree");
+});
+
 test("lookupWorktree: a linked worktree of a submodule (repository under the superproject's .git/modules) is a failed lookup", (t) => {
 	const base = scratch();
 	cleanup(t, base);

@@ -1194,6 +1194,36 @@ test("an indexed submodule checkout is its own project, but a disabled superproj
 	assert.equal(readFileSync(seededDb(repo), "utf8"), "main index", "the superproject index is never deleted");
 });
 
+test("a submodule inside a linked superproject worktree is withheld by a disabled main checkout at startup and compaction (S4, S10)", async (t) => {
+	const home = tempConfigHome(t);
+	const base = temp("pcs-rt-subwt-");
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const source = join(base, "source");
+	mkdirSync(source);
+	git(source, ["init", "-q"]);
+	writeFileSync(join(source, "file.txt"), "x\n");
+	git(source, ["add", "file.txt"]);
+	git(source, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"]);
+	const repo = join(base, "super");
+	mkdirSync(repo);
+	git(repo, ["init", "-q"]);
+	const worktree = join(base, "super-wt");
+	git(repo, ["worktree", "add", "-q", worktree, "-b", "wt-branch"]);
+	// This gitdir lives at <repo>/.git/worktrees/<name>/modules/sub and has no `commondir` of its own.
+	git(worktree, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub"]);
+	const submodule = join(worktree, "sub");
+	indexWorktree(submodule);
+	write(localPath(repo), { enabled: false });
+	write(localPath(submodule), { enabled: true });
+	const started = await startAsParent(submodule, home.dir);
+	assert.equal(started.started, false, "a disabled main checkout withholds a submodule of its linked worktree");
+	assert.deepEqual(started.prepared, []);
+	const compacted = await compactIn(submodule, home.dir, t);
+	assert.equal(compacted.started, false);
+	assert.deepEqual(compacted.runs, []);
+	assert.equal(readFileSync(seededDb(submodule), "utf8"), "worktree index", "withholding never deletes the submodule index");
+});
+
 // --- Known limitation (docs/known-limits.md): a separate store named `.git` follows git's own attribution (S4, S10) ---
 // With `git init --separate-git-dir <other>/.git`, git lists `<other>` as the main worktree and nothing on disk names
 // the real main checkout, so both production gates check `<other>`'s policy: a disable in the real main checkout does
