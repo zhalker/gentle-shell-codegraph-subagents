@@ -374,6 +374,69 @@ test("a destination worktree's own disable is still reported as worktree-disable
 	assert.deepEqual(copies, []);
 });
 
+/**
+ * Seeds `count` worktrees with a lock double and a sync callback, recording every lock, copy and sync in one log, so
+ * a withheld root can be shown to get none of them. `makePolicy` receives the main checkout and the worktree roots
+ * (forward slashes) and returns the provider, or undefined for no policy at all.
+ */
+async function seedLoggedWithPolicy(count: number, makePolicy: (repo: string, worktrees: string[]) => ((root: string) => SeedPolicy) | undefined, t: { after(fn: () => void): void }) {
+	const { repo, worktrees, base } = repoWithWorktrees(count);
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	mkdirSync(join(repo, ".codegraph"));
+	writeFileSync(join(repo, ".codegraph", "codegraph.db"), "seed");
+	const log: string[] = [];
+	const worktreePolicy = makePolicy(slashed(repo), worktrees.map(slashed));
+	const result = await seedSessionWorktrees({
+		cwd: repo,
+		exists: existsSync,
+		sourceBusy: () => false,
+		copy: (_from, to) => { log.push(`copy:${slashed(to)}`); writeFileSync(to, "seed"); return true; },
+		run: (args, cwd) => { log.push(`run:${args.join(" ")}:${slashed(cwd)}`); return Promise.resolve(true); },
+		lock: fakeLock(log),
+		...(worktreePolicy === undefined ? {} : { worktreePolicy }),
+	});
+	return { repo, worktrees, result, log };
+}
+
+/** The lock, copy and sync sequence of one fully seeded worktree, as the lock test above pins it. */
+const seededSequence = (repo: string, wt: string): string[] => [`acquire:${slashed(wt)}`, `acquire:${repo}`, `copy:${slashed(join(wt, ".codegraph", "codegraph.db.seeding"))}`, `release:${repo}`, `run:sync -q:${slashed(wt)}`, `release:${slashed(wt)}`];
+
+test("a worktree whose own config disables CodeGraph gets no lock, copy or sync, while an allowed sibling still seeds", async (t) => {
+	const { repo, worktrees, result, log } = await seedLoggedWithPolicy(2, (_repo, wts) => (root) => policy(slashed(root) === wts[0] ? { enabled: false, disabledBy: "local" } : {}), t);
+	assert.deepEqual(result.seeded, [join(worktrees[1]!, ".codegraph", "codegraph.db")], JSON.stringify(result.skipped));
+	assert.deepEqual(result.skipped, [withheldBy(worktrees[0]!, "worktree-disabled")]);
+	assert.deepEqual(log, seededSequence(repo, worktrees[1]!), "the disabled worktree is never locked, copied into or synced");
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("a disabled main project takes no lock, copy or sync in any worktree, even one whose own config enables CodeGraph", async (t) => {
+	const { worktrees, result, log } = await seedLoggedWithPolicy(2, (repo) => (root) => policy(slashed(root) === repo ? { enabled: false, disabledBy: "local" } : {}), t);
+	assert.deepEqual(result.seeded, []);
+	assert.deepEqual(result.skipped, worktrees.map((wt) => withheldBy(wt, "parent-disabled")));
+	assert.deepEqual(log, [], "no lock, copy or sync runs anywhere");
+});
+
+test("a worktree whose own policy cannot be resolved fails closed for that worktree only", async (t) => {
+	const { repo, worktrees, result, log } = await seedLoggedWithPolicy(2, (_repo, wts) => (root) => {
+		if (slashed(root) === wts[0]) throw new Error("unreadable config");
+		return policy();
+	}, t);
+	assert.deepEqual(result.seeded, [join(worktrees[1]!, ".codegraph", "codegraph.db")], JSON.stringify(result.skipped));
+	assert.deepEqual(result.skipped, [withheldBy(worktrees[0]!, "worktree-disabled")]);
+	assert.deepEqual(log, seededSequence(repo, worktrees[1]!), "the unresolvable worktree is never locked, copied into or synced");
+	assert.equal(existsSync(join(worktrees[0]!, ".codegraph")), false);
+});
+
+test("an index policy that allows every worktree seeds exactly as no policy does", async (t) => {
+	const gated = await seedLoggedWithPolicy(2, () => () => policy(), t);
+	const ungated = await seedLoggedWithPolicy(2, () => undefined, t);
+	for (const run of [gated, ungated]) {
+		assert.deepEqual(run.result.seeded, run.worktrees.map((wt) => join(wt, ".codegraph", "codegraph.db")), JSON.stringify(run.result.skipped));
+		assert.deepEqual(run.result.skipped, []);
+		assert.deepEqual(run.log, run.worktrees.flatMap((wt) => seededSequence(run.repo, wt)));
+	}
+});
+
 test("without a source lock, a writer starting after the initial gate prevents copying", async (t) => {
 	const { repo, base } = repoWithWorktrees(1);
 	t.after(() => rmSync(base, { recursive: true, force: true }));
