@@ -177,11 +177,35 @@ interface GentlePi {
 
 type Discovery = { found: true; pi: GentlePi } | { found: false; reason: string };
 
-/** Locates gentle-pi where Pi installs it and reads what the repair needs from it. */
-function openGentlePi(agentDir: string): Discovery {
-	const dir = join(agentDir, GENTLE_PI_TREE);
-	const pkg = parseJson(readText(join(dir, "package.json")));
-	if (!isRecord(pkg) || pkg.name !== "gentle-pi") return { found: false, reason: `gentle-pi was not found in ${dir}` };
+/**
+ * Where gentle-pi's tree may be, most specific first: Pi's own npm layout inside the agent dir, then the bundled
+ * Gentle Shell under `current` (the active version's symlink) and under each `versions/<version>`, newest first. A
+ * shell that installs gentle-pi under `versions/` would otherwise make the repair silently do nothing.
+ */
+export function gentlePiTrees(agentDir: string, home: string, env: Env): string[] {
+	const trees = [join(agentDir, GENTLE_PI_TREE)];
+	const marker = env.GENTLE_SHELL_HOME;
+	const root = marker !== undefined && marker.length > 0 && isAbsolute(marker) ? marker : join(home, ".gentle-shell");
+	trees.push(join(root, "current", "node_modules", "gentle-pi"));
+	let versions: string[] = [];
+	try {
+		versions = readdirSync(join(root, "versions"));
+	} catch {
+		versions = [];
+	}
+	versions.sort((left, right) => left.localeCompare(right, "en", { numeric: true })).reverse();
+	for (const version of versions) trees.push(join(root, "versions", version, "node_modules", "gentle-pi"));
+	return trees;
+}
+
+/** Locates gentle-pi where Pi or a bundled Gentle Shell installs it and reads what the repair needs from it. */
+function openGentlePi(agentDir: string, home: string, env: Env): Discovery {
+	const trees = gentlePiTrees(agentDir, home, env);
+	const dir = trees.find((tree) => {
+		const pkg = parseJson(readText(join(tree, "package.json")));
+		return isRecord(pkg) && pkg.name === "gentle-pi";
+	});
+	if (dir === undefined) return { found: false, reason: `gentle-pi was not found in ${trees.join(" or ")}` };
 	const history = parseJson(readText(join(dir, BODY_HISTORY)));
 	if (!isRecord(history) || history.schemaVersion !== 1 || !isRecord(history.bodies)) {
 		return { found: false, reason: `${join(dir, BODY_HISTORY)} is missing or unreadable` };
@@ -447,7 +471,7 @@ export function repairFrozenAgentFiles(input: RepairInput): RepairOutcome {
 	outcome.settled.push(...settled.settled);
 	outcome.skipped.push(...settled.skipped);
 
-	const discovery = openGentlePi(input.agentDir);
+	const discovery = openGentlePi(input.agentDir, input.home, input.env);
 	if (!discovery.found) {
 		outcome.skipped.push({ file: input.agentDir, reason: discovery.reason });
 		return outcome;
