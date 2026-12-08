@@ -108,6 +108,31 @@ test("S8: a package.json of another package is not gentle-pi, and nothing is tou
 	assert.deepEqual(listing(agentDir), before);
 });
 
+/** A frozen judge whose gentle-pi lives only in the bundled Gentle Shell layout, not in the agent dir. */
+function bundledSetup(t: TestContext): string {
+	const agentDir = mkdtempSync(join(tmpdir(), "pcs-repair-bundled-"));
+	t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+	mkdirSync(join(agentDir, "agents"));
+	const piDir = join(agentDir, ".gentle-shell", "versions", "4.9.0", "node_modules", "gentle-pi");
+	mkdirSync(join(piDir, "assets", "migrations"), { recursive: true });
+	writeFileSync(join(piDir, "package.json"), JSON.stringify({ name: "gentle-pi" }));
+	writeFileSync(join(piDir, "assets", "migrations", "agent-body-history.json"), JSON.stringify({ schemaVersion: 1, bodies: shippedBodies() }));
+	mkdirSync(join(piDir, "assets", "agents"), { recursive: true });
+	for (const name of readdirSync(join(FIXTURES, "shipped"))) writeFileSync(join(piDir, "assets", "agents", name), shippedText(name));
+	mkdirSync(join(agentDir, "gentle-ai"), { recursive: true });
+	writeFileSync(join(agentDir, "gentle-ai", "managed-assets.json"), JSON.stringify({ schemaVersion: 1, assets: {} }));
+	mkdirSync(join(agentDir, ".pi", "gentle-ai"), { recursive: true });
+	writeFileSync(join(agentDir, ".pi", "gentle-ai", "models.json"), JSON.stringify(fixtureModels()));
+	for (const [name, content] of Object.entries(frozenJudge())) writeFileSync(join(agentDir, "agents", name), content);
+	return agentDir;
+}
+
+test("S8: gentle-pi is found in the bundled Gentle Shell layout, not only in the agent dir", (t) => {
+	const agentDir = bundledSetup(t);
+	const outcome = repair(agentDir);
+	assert.doesNotMatch(reasons(outcome.skipped), /gentle-pi was not found/);
+});
+
 test("S8: without a readable body history nothing is touched and the reason names it", (t) => {
 	const agentDir = setup(t, { history: null, agents: frozenJudge() });
 	const before = listing(agentDir);
