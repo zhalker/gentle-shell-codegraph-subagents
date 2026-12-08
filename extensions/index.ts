@@ -9,7 +9,7 @@ import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
 import { persistLocalPreference, preferenceNotice, runtimeConfig, startGatedAutoIndex, startGatedCompactionSync, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
 import { realInitLock, isInitLocked, isInitRunning } from "../src/initlock.ts";
-import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
+import { chooseIndexNotice, firstPromptMessage, INDEX_NOTICE_TYPE, logDirectory, logPrefetch, logSync, noticeTools, type PrefetchOutcome } from "../src/index-notice.ts";
 import { explorePerCase, prefetchForExplorer } from "../src/prefetch.ts";
 import { messageText, promptContext, promptMessageLine } from "../src/prompt-context.ts";
 import { seedSessionWorktrees } from "../src/session-seed.ts";
@@ -199,7 +199,7 @@ export default function (pi: ExtensionAPI) {
 				timeoutMs: policy.timeoutMs,
 				engineVersion: () => sessionEngineVersion("startup"),
 				writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
-				log: (entry) => logSync(entry),
+				log: (entry) => logSync(entry, logDirectory(getAgentDir())),
 			}),
 		});
 	});
@@ -323,7 +323,7 @@ export default function (pi: ExtensionAPI) {
 					return result.text;
 				},
 			});
-			if (outcome !== undefined) logPrefetch({ cwd: ctx.cwd, outcome, ms: Date.now() - started });
+			if (outcome !== undefined) logPrefetch({ cwd: ctx.cwd, outcome, ms: Date.now() - started }, logDirectory(getAgentDir()));
 			const message = firstPromptMessage({ notice, reminder, prefetch: content, child, afterCompaction: state.afterCompaction });
 			return message === undefined ? undefined : { message };
 		} catch {

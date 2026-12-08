@@ -14,6 +14,7 @@ import {
 	INDEX_NOTICE_MARKER,
 	INDEX_NOTICE_TYPE,
 	indexNotice,
+	logDirectory,
 	logPrefetch,
 	noticeTools,
 } from "../src/index-notice.ts";
@@ -113,6 +114,14 @@ test("S1: the notice asks for the tools first and says how to search when CodeGr
 	assert.match(notice, /call the `codegraph` tool .* FIRST, before grep, find or broad reads/);
 	assert.match(notice, /do not check whether the index exists/i);
 	assert.match(notice, /grep for string literals/);
+});
+
+test("S1: the diagnostic log lives under the Pi agent dir, so a custom home is honored", (t) => {
+	const root = scratchDir(t);
+	const agentDir = join(root, "custom-agent-home");
+	assert.equal(logDirectory(agentDir), join(agentDir, "codegraph-subagents"), "the log dir is the package folder inside the agent dir");
+	logPrefetch({ cwd: "/srv/a", outcome: "ok", ms: 7 }, logDirectory(agentDir));
+	assert.match(readFileSync(join(agentDir, "codegraph-subagents", "prefetch.log"), "utf8"), /\tok\t7ms\t\/srv\/a\n$/, "the entry lands in the agent dir");
 });
 
 test("S1: one log line per prefetch, tab separated: ISO time, outcome, Nms, cwd", (t) => {
