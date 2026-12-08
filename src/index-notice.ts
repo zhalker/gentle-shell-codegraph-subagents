@@ -87,7 +87,14 @@ function appendLog(dir: string, file: string, entry: { cwd: string; outcome: str
 	}
 }
 
-const DEFAULT_LOG_DIR = () => join(homedir(), ".pi", "agent", "codegraph-subagents");
+/**
+ * Where this package writes its diagnostic logs: its own folder inside the Pi agent dir, so a host that resolves a
+ * custom agent home writes them there instead of under a hardcoded `~/.pi/agent`.
+ */
+export const logDirectory = (agentDir: string): string => join(agentDir, "codegraph-subagents");
+
+// Only a caller that names no directory falls back to the default Pi home (the tests do).
+const DEFAULT_LOG_DIR = () => logDirectory(join(homedir(), ".pi", "agent"));
 
 /** Appends one line per explorer prefetch, so a failure that the model never sees can still be diagnosed. */
 export function logPrefetch(
