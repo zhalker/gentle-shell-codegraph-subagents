@@ -17,6 +17,7 @@ import { seedWorktreeIndex } from "../src/seed.ts";
 import { applyToolOverlays, findGentlePiVersion, resolveConfigHome, shouldUseOverlay } from "../src/tool-overlay.ts";
 import { lookupWorktree } from "../src/worktree.ts";
 import { warmUpDaemon } from "../src/warmup.ts";
+import { runStartupSync } from "../src/startup-sync.ts";
 import { repairFrozenAgentFiles, repairNotices, settleAgentFileRepairs, type RepairOutcome } from "../src/repair.ts";
 import { chooseSkillReminder, SKILL_REMINDER_TYPE } from "../src/skill-reminder.ts";
 
@@ -102,6 +103,7 @@ function startPreparation(
 		readIndexVersion: () => readIndexVersionMarker(ctx.cwd, existsSync),
 		writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
 		run: runCodegraph,
+		runSync: runStartupSync,
 		lock: realInitLock,
 		sync: realSyncLock,
 		staleEngine: codegraphIndexStale,
