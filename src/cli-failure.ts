@@ -16,11 +16,12 @@ function stripEscapesAndControl(text: string): string {
 	return text
 		// CSI sequences (color, cursor movement): ESC [ ... final byte.
 		.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-		// OSC sequences (e.g. a terminal title): ESC ] ... BEL, or until end when unterminated.
-		.replace(/\x1b\][^\x07]*(?:\x07|$)/g, "")
+		// OSC sequences (e.g. a terminal title): ESC ] ... BEL, ST (ESC \) or end of input when unterminated.
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)/g, "")
 		// Any other escape byte.
 		.replace(/\x1b/g, "")
-		// Control characters, keeping only \r and \n so the lines can be split below.
+		// Tabs keep words apart; other control characters carry no meaning here, and \r/\n split the lines below.
+		.replace(/\t/g, " ")
 		.replace(/[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]/g, "");
 }
 

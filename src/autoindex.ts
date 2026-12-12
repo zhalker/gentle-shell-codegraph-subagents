@@ -474,6 +474,12 @@ export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: Syn
 
 /** How long a killed init may take to be gone before the timeout is reported anyway. */
 const KILL_WAIT_MS = 10_000;
+
+/** How many characters of a failed run's stderr are kept: the reason is printed at the end. */
+const STDERR_TAIL_CHARS = 4096;
+
+/** How long a nonzero exit waits for the CLI's last stderr lines before settling anyway. */
+const STDERR_DRAIN_MS = 50;
 /**
  * The longest delay one Node timer holds (2^31-1 ms, about 24.8 days, i.e. 35791 whole minutes). A longer delay
  * is not honored: Node warns (TimeoutOverflowWarning) and fires it after 1 ms, which would kill the writer at once.
@@ -496,11 +502,13 @@ export function runCodegraphOutcome(args: string[], cwd: string, timeoutMs: numb
 		let stderr = "";
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let grace: ReturnType<typeof setTimeout> | undefined;
+		let drain: ReturnType<typeof setTimeout> | undefined;
 		const finish = (outcome: RunOutcome) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			clearTimeout(grace);
+			clearTimeout(drain);
 			resolve(outcome);
 		};
 		let child;
@@ -517,7 +525,8 @@ export function runCodegraphOutcome(args: string[], cwd: string, timeoutMs: numb
 			resolve({ ok: false, failure: "spawn", stderr: "" });
 			return;
 		}
-		child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL_CHARS); });
 		if (child.pid !== undefined) {
 			try { onSpawn?.(child.pid, { proxy: shelled }); } catch { /* recording the pid is never worth failing the init */ }
 		}
@@ -537,9 +546,15 @@ export function runCodegraphOutcome(args: string[], cwd: string, timeoutMs: numb
 		};
 		arm(timeoutMs);
 		child.on("error", () => finish({ ok: false, failure: "spawn", stderr: "" }));
-		// A killed shell can leave the stderr pipe open through a survivor process, so the timeout outcome is settled
-		// when the process is gone, not when the stream closes; `close` still settles every ordinary run.
-		child.on("exit", () => { if (timedOut) finish({ ok: false, failure: "timeout", stderr: "" }); });
+		// The outcome follows the process, never the stderr pipe: a descendant can keep that pipe open past its parent's
+		// exit, so waiting for the stream to close would turn a finished command into a timeout. A nonzero exit gets a
+		// short bounded drain so the CLI's own last lines still arrive; `close` settles first whenever it can.
+		child.on("exit", (code) => {
+			if (timedOut) { finish({ ok: false, failure: "timeout", stderr: "" }); return; }
+			if (code === 0) { finish({ ok: true, stderr: "" }); return; }
+			drain = setTimeout(() => finish({ ok: false, failure: "exit", stderr }), STDERR_DRAIN_MS);
+			drain.unref?.();
+		});
 		child.on("close", (code) => {
 			if (timedOut) finish({ ok: false, failure: "timeout", stderr: "" });
 			else if (code === 0) finish({ ok: true, stderr: "" });

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { autoIndex, runCodegraph, runCodegraphOutcome } from "../src/autoindex.ts";
@@ -103,4 +104,63 @@ test("e2e: a successful init leaves failure undefined", async () => {
 	assert.equal(result.action, "init");
 	assert.equal(result.ok, true);
 	assert.equal(result.failure, undefined);
+});
+
+test("sanitizer turns tabs into spaces and keeps the words apart", () => {
+	assert.equal(cliFailureReason("✗ Failed to index: database\tis\tlocked"), "database is locked");
+});
+
+test("sanitizer ends an OSC sequence at ST and keeps the diagnostic that follows", () => {
+	assert.equal(cliFailureReason("\x1b]0;codegraph\x1b\\✗ Failed to index: database is locked"), "database is locked");
+});
+
+/** Writes a fake `codegraph` and puts it first on PATH for the length of one async call. */
+async function withFakeCodegraph<T>(body: string, run: (dir: string) => Promise<T>): Promise<T> {
+	const dir = mkdtempSync(join(tmpdir(), "pcs-cli-failure-"));
+	writeFileSync(join(dir, "fake.js"), body);
+	installFakeCodegraph(dir);
+	const oldPath = process.env.PATH ?? "";
+	process.env.PATH = `${dir}${delimiter}${oldPath}`;
+	try {
+		return await run(dir);
+	} finally {
+		process.env.PATH = oldPath;
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+	}
+}
+
+test("the runner decodes stderr across chunk boundaries, so a split accent survives", async () => {
+	const outcome = await withFakeCodegraph([
+		`process.stderr.write(Buffer.from("✗ Failed to index: caf"));`,
+		`setTimeout(() => {`,
+		`  process.stderr.write(Buffer.from([0xC3]));`,
+		`  process.stderr.write(Buffer.from([0xA9]));`,
+		`  process.stderr.write(" locked\\n");`,
+		`  process.exit(1);`,
+		`}, 30);`,
+	].join("\n"), (dir) => runCodegraphOutcome(["init", "-y"], dir, 20_000));
+	assert.equal(outcome.ok, false);
+	assert.equal(cliFailureReason(outcome.stderr), "café locked");
+});
+
+test("a successful exit settles even when a descendant keeps the stderr pipe open", async () => {
+	const started = Date.now();
+	const outcome = await withFakeCodegraph([
+		`const cp = require("node:child_process");`,
+		`const fs = require("node:fs");`,
+		`const survivor = cp.spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { detached: true, stdio: ["ignore", "ignore", "inherit"] });`,
+		`fs.writeFileSync(require("node:path").join(__dirname, "survivor.pid"), String(survivor.pid));`,
+		`survivor.unref();`,
+		`process.exit(0);`,
+	].join("\n"), async (dir) => {
+		const result = await runCodegraph(["init", "-y"], dir, 5_000);
+		const pidFile = join(dir, "survivor.pid");
+		const survivorPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+		if (survivorPid > 0) {
+			spawnSync(process.platform === "win32" ? "taskkill" : "kill", process.platform === "win32" ? ["/PID", String(survivorPid), "/T", "/F"] : ["-9", String(survivorPid)], { windowsHide: true, stdio: "ignore" });
+		}
+		return { result, elapsed: Date.now() - started };
+	});
+	assert.equal(outcome.result, true);
+	assert.ok(outcome.elapsed < 5_000, `settled in ${outcome.elapsed} ms, not at the timeout`);
 });
