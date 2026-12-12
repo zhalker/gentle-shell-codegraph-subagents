@@ -509,6 +509,8 @@ export function runCodegraphOutcome(args: string[], cwd: string, timeoutMs: numb
 			clearTimeout(timer);
 			clearTimeout(grace);
 			clearTimeout(drain);
+			// The outcome is fixed: release the parent's read end, which a surviving descendant may otherwise hold open.
+			try { child?.stderr?.destroy(); } catch { /* an already closed stream frees itself */ }
 			resolve(outcome);
 		};
 		let child;
