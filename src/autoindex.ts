@@ -217,6 +217,8 @@ export interface AutoIndexInput {
 	codegraphBusy?(cwd: string): boolean;
 	/** Runs `codegraph <args>` in `cwd`; true when it exited 0. `onSpawn` gets the pid of that process. */
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
+	/** Optional startup-only sync runner; init, rebuild and worktree seed continue to use run. */
+	runSync?(cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
 	rebuildOnOutdatedEngine?: boolean;
 	/**
@@ -332,7 +334,7 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			// exactly like the version-marker rebuild, so two sessions never rebuild the same index at once.
 			if (await indexNeedsRebuild(input)) return await reindex(input);
 			announce();
-			if (input.sync === undefined) return { action, ok: await input.run(["sync", "-q"], input.cwd, SYNC_TIMEOUT_MS) };
+			if (input.sync === undefined) return { action, ok: input.runSync ? await input.runSync(input.cwd, SYNC_TIMEOUT_MS) : await input.run(["sync", "-q"], input.cwd, SYNC_TIMEOUT_MS) };
 			const outcome = await input.sync.request(input.cwd, (onSpawn) => runSyncAttempt(input, onSpawn));
 			if (outcome.status === "ran") return { action, ok: outcome.ok };
 			if (outcome.status === "coalesced") return { action, ok: true, coalesced: true };
@@ -388,7 +390,7 @@ function defaultCopySeed(from: string, to: string): boolean {
 }
 
 /** What one coordinated sync attempt needs: the project, the package's index lock and the way to run the CLI. */
-export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run">;
+export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run" | "runSync">;
 
 /** What one coordinated rebuild attempt needs: a sync attempt's input plus the init/rebuild timeout (absent: `INIT_TIMEOUT_MS`). */
 export type RebuildAttemptInput = SyncAttemptInput & Pick<AutoIndexInput, "timeoutMs">;
@@ -405,10 +407,13 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
 	if (attempt?.status === "busy") return { ran: false };
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
-		const ok = await input.run(["sync", "-q"], input.cwd, SYNC_TIMEOUT_MS, (pid, options) => {
+		const onChild: SyncSpawn = (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the sync */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the sync */ }
-		});
+		};
+		const ok = input.runSync
+			? await input.runSync(input.cwd, SYNC_TIMEOUT_MS, onChild)
+			: await input.run(["sync", "-q"], input.cwd, SYNC_TIMEOUT_MS, onChild);
 		return { ran: true, ok };
 	} finally {
 		attempt?.release();
