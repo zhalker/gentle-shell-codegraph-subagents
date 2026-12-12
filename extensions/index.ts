@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
-import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
+import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, runCodegraphOutcome, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
+import { failureWarning } from "../src/cli-failure.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
 import { persistLocalPreference, preferenceNotice, runtimeConfig, startGatedAutoIndex, startGatedCompactionSync, statusLines } from "../src/config-runtime.ts";
 import { exploreViaDaemon } from "../src/daemonclient.ts";
@@ -103,6 +104,7 @@ function startPreparation(
 		readIndexVersion: () => readIndexVersionMarker(ctx.cwd, existsSync),
 		writeIndexVersion: (version) => writeIndexVersionMarker(ctx.cwd, version),
 		run: runCodegraph,
+		runDetailed: runCodegraphOutcome,
 		runSync: runStartupSync,
 		lock: realInitLock,
 		sync: realSyncLock,
@@ -121,7 +123,10 @@ function startPreparation(
 			else if (result.coalesced) say("another session is syncing the CodeGraph index of this project", "info");
 			else if (result.queued) say("the CodeGraph index sync is waiting for the index to be free", "info");
 			else if (result.unavailable) say(`could not coordinate the CodeGraph index sync in ${ctx.cwd}`, "warning");
-			else if (!result.ok) say(`codegraph ${result.action === "reindex" ? "index" : result.action} failed in ${ctx.cwd}`, "warning");
+			else if (!result.ok) {
+				const op = result.action === "reindex" ? "index" : result.action;
+				say(failureWarning(op, ctx.cwd, result.failure), "warning");
+			}
 			else say(result.action === "init" ? "CodeGraph index created"
 				: result.action === "seed" ? "CodeGraph index seeded from the main repo and synced"
 				: result.action === "reindex" ? "CodeGraph index rebuilt"

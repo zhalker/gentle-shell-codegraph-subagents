@@ -7,6 +7,7 @@ import { killTree } from "./prefetch.ts";
 import { projectArgument } from "./daemonclient.ts";
 import { codegraphSpawn } from "./paths.ts";
 import { seedWorktreeIndex, worktreeIndexAction, worktreeOf } from "./seed.ts";
+import { type RunOutcome } from "./cli-failure.ts";
 
 export { codegraphWritingIndex } from "./initlock.ts";
 
@@ -217,6 +218,8 @@ export interface AutoIndexInput {
 	codegraphBusy?(cwd: string): boolean;
 	/** Runs `codegraph <args>` in `cwd`; true when it exited 0. `onSpawn` gets the pid of that process. */
 	run(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
+	/** Runs `codegraph <args>` in `cwd` and reports a detailed {@link RunOutcome} with bounded stderr; init and rebuild use it when present, `run` otherwise. */
+	runDetailed?(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<RunOutcome>;
 	/** Optional startup-only sync runner; init, rebuild and worktree seed continue to use run. */
 	runSync?(cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean>;
 	/** Whether CodeGraph's stale-engine warning turns a sync into a full rebuild; enabled unless set to false. */
@@ -277,6 +280,8 @@ export interface AutoIndexResult {
 	queued?: boolean;
 	/** The coordination state could not be used, so no sync was started here. */
 	unavailable?: boolean;
+	/** The detailed run outcome of a failed init or reindex; absent for every other result. */
+	failure?: RunOutcome;
 }
 
 /** Brings the CodeGraph index of the project Pi started in up to date, or creates it. Never rejects. */
@@ -353,12 +358,14 @@ export async function autoIndex(input: AutoIndexInput): Promise<AutoIndexResult>
 			}
 			announce();
 			// The lock records the pid of the init, so it stays held while that process lives, even after this session.
-			const initialised = await input.run(["init", "-y"], input.cwd, initTimeoutMs, (pid, options) => adopt(pid, options));
-			if (!initialised && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
+			const outcome = await runDetailedOrRun(input, ["init", "-y"], input.cwd, initTimeoutMs, (pid, options) => adopt(pid, options));
+			if (!outcome.ok && (input.codegraphBusy ?? codegraphWritingIndex)(input.cwd)) {
 				// CodeGraph's own lock still names a live init: another party is building this index, not this session.
 				return { action, ok: true, joined: true };
 			}
-			return { action, ok: initialised };
+			return outcome.ok
+				? { action, ok: true }
+				: { action, ok: false, ...(input.runDetailed !== undefined ? { failure: outcome } : {}) };
 		} finally {
 			attempt?.release();
 		}
@@ -376,7 +383,9 @@ async function reindex(input: AutoIndexInput): Promise<AutoIndexResult> {
 	const action = "reindex";
 	const outcome = await runRebuildAttempt(input, () => {}, () => { try { input.onStart?.(action); } catch { /* telling the user is never worth stopping the index */ } });
 	if (!outcome.ran) return { action, ok: true, joined: true };
-	return { action, ok: outcome.ok };
+	return outcome.ok
+		? { action, ok: true }
+		: { action, ok: false, ...(outcome.run !== undefined ? { failure: outcome.run } : {}) };
 }
 
 /** The seed copy for real runs: a plain file copy of the db, staged by {@link seedWorktreeIndex}. */
@@ -393,7 +402,23 @@ function defaultCopySeed(from: string, to: string): boolean {
 export type SyncAttemptInput = Pick<AutoIndexInput, "cwd" | "lock" | "run" | "runSync">;
 
 /** What one coordinated rebuild attempt needs: a sync attempt's input plus the init/rebuild timeout (absent: `INIT_TIMEOUT_MS`). */
-export type RebuildAttemptInput = SyncAttemptInput & Pick<AutoIndexInput, "timeoutMs">;
+export type RebuildAttemptInput = SyncAttemptInput & Pick<AutoIndexInput, "timeoutMs" | "runDetailed">;
+
+/**
+ * Runs `codegraph <args>` with a detailed outcome: `runDetailed` when the caller supplied it, otherwise `run`
+ * with an empty stderr, so an absent `runDetailed` leaves every existing result and message unchanged.
+ */
+async function runDetailedOrRun(
+	input: Pick<AutoIndexInput, "run" | "runDetailed">,
+	args: string[],
+	cwd: string,
+	timeoutMs: number,
+	onSpawn?: (pid: number, options?: { proxy?: boolean }) => void,
+): Promise<RunOutcome> {
+	if (input.runDetailed !== undefined) return input.runDetailed(args, cwd, timeoutMs, onSpawn);
+	const ok = await input.run(args, cwd, timeoutMs, onSpawn);
+	return ok ? { ok: true, stderr: "" } : { ok: false, failure: "exit", stderr: "" };
+}
 
 /**
  * One sync attempt under the coordination. It takes the package's index lock for the whole run, so an init can
@@ -426,7 +451,7 @@ export async function runSyncAttempt(input: SyncAttemptInput, onSpawn: SyncSpawn
  * lock, because a rebuild rewrites the whole index like an init, so the explorer's prefetch is skipped during it.
  * `onRun`, when given, fires after the lock is taken and before the command, only when this attempt really runs.
  */
-export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<SyncAttemptResult> {
+export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: SyncSpawn, onRun?: () => void, onSuccess?: () => Promise<void>): Promise<{ ran: true; ok: boolean; run?: RunOutcome } | { ran: false }> {
 	// The lock is trusted as long as the rebuild may run: a longer configured timeout must not let it expire mid-run.
 	const rebuildTimeoutMs = input.timeoutMs ?? INIT_TIMEOUT_MS;
 	const attempt = input.lock?.acquire(input.cwd, { timeoutMs: rebuildTimeoutMs });
@@ -434,14 +459,14 @@ export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: Syn
 	const adopt = attempt?.status === "acquired" ? attempt.adopt : () => {};
 	try {
 		try { onRun?.(); } catch { /* telling the user is never worth stopping the rebuild */ }
-		const ok = await input.run(["index", "-q"], input.cwd, rebuildTimeoutMs, (pid, options) => {
+		const outcome = await runDetailedOrRun(input, ["index", "-q"], input.cwd, rebuildTimeoutMs, (pid, options) => {
 			try { adopt(pid, options); } catch { /* recording the pid is never worth failing the rebuild */ }
 			try { onSpawn(pid, options); } catch { /* the coordination record is never worth failing the rebuild */ }
 		});
-		if (ok && onSuccess) {
+		if (outcome.ok && onSuccess) {
 			try { await onSuccess(); } catch { /* an unrecorded version is safer than a false marker */ }
 		}
-		return { ran: true, ok };
+		return { ran: true, ok: outcome.ok, ...(input.runDetailed !== undefined ? { run: outcome } : {}) };
 	} finally {
 		attempt?.release();
 	}
@@ -449,6 +474,12 @@ export async function runRebuildAttempt(input: RebuildAttemptInput, onSpawn: Syn
 
 /** How long a killed init may take to be gone before the timeout is reported anyway. */
 const KILL_WAIT_MS = 10_000;
+
+/** How many characters of a failed run's stderr are kept: the reason is printed at the end. */
+const STDERR_TAIL_CHARS = 4096;
+
+/** How long a nonzero exit waits for the CLI's last stderr lines before settling anyway. */
+const STDERR_DRAIN_MS = 50;
 /**
  * The longest delay one Node timer holds (2^31-1 ms, about 24.8 days, i.e. 35791 whole minutes). A longer delay
  * is not honored: Node warns (TimeoutOverflowWarning) and fires it after 1 ms, which would kill the writer at once.
@@ -456,24 +487,31 @@ const KILL_WAIT_MS = 10_000;
 const MAX_TIMER_MS = 2_147_483_647;
 
 /**
- * Runs the codegraph CLI with fixed arguments for the project in `cwd`. It runs from
- * the temp dir with the project as the last argument (`sync -q <path>`, `init -y <path>`), spelled as its
- * daemon registered it; cmd.exe does not accept a UNC working directory, and another spelling starts another daemon.
- * `onSpawn` gets the pid of the process, which the init lock records, and whether that pid is only the shell
- * that was spawned around the real init (Windows runs the npm shim through a shell). A timeout kills the
- * process tree and only reports the failure once that process is gone: its pid must not outlive the result.
+ * Runs the codegraph CLI with fixed arguments for the project in `cwd`, reporting a bounded {@link RunOutcome}
+ * (stderr capped to the last 4096 characters, only kept when the run failed). It runs from the temp dir with the
+ * project as the last argument (`sync -q <path>`, `init -y <path>`), spelled as its daemon registered it; cmd.exe
+ * does not accept a UNC working directory, and another spelling starts another daemon. `onSpawn` gets the pid of
+ * the process, which the init lock records, and whether that pid is only the shell that was spawned around the
+ * real init (Windows runs the npm shim through a shell). A timeout kills the process tree and only reports the
+ * failure once that process is gone: its pid must not outlive the result.
  */
-export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean> {
+export function runCodegraphOutcome(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<RunOutcome> {
 	return new Promise((resolve) => {
 		let settled = false;
+		let timedOut = false;
+		let stderr = "";
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let grace: ReturnType<typeof setTimeout> | undefined;
-		const finish = (ok: boolean) => {
+		let drain: ReturnType<typeof setTimeout> | undefined;
+		const finish = (outcome: RunOutcome) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			clearTimeout(grace);
-			resolve(ok);
+			clearTimeout(drain);
+			// The outcome is fixed: release the parent's read end, which a surviving descendant may otherwise hold open.
+			try { child?.stderr?.destroy(); } catch { /* an already closed stream frees itself */ }
+			resolve(outcome);
 		};
 		let child;
 		// Windows needs a shell to run the .cmd shim that npm installs for codegraph: the pid that comes back is
@@ -483,19 +521,22 @@ export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onS
 			const run = codegraphSpawn(args, projectArgument(cwd));
 			const env = { ...process.env, ...run.env };
 			child = run.shell
-				? spawn(run.command, { cwd: run.cwd, env, shell: true, windowsHide: true, stdio: "ignore" })
-				: spawn(run.command, run.args, { cwd: run.cwd, env, windowsHide: true, stdio: "ignore" });
+				? spawn(run.command, { cwd: run.cwd, env, shell: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] })
+				: spawn(run.command, run.args, { cwd: run.cwd, env, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
 		} catch {
-			resolve(false);
+			resolve({ ok: false, failure: "spawn", stderr: "" });
 			return;
 		}
+		child.stderr?.setEncoding("utf8");
+		child.stderr?.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL_CHARS); });
 		if (child.pid !== undefined) {
 			try { onSpawn?.(child.pid, { proxy: shelled }); } catch { /* recording the pid is never worth failing the init */ }
 		}
 		const expire = () => {
+			timedOut = true;
 			killTree(child.pid, child);
 			// A killed init may still be closing; the lock lookup waits for it, up to a point.
-			grace = setTimeout(() => finish(false), KILL_WAIT_MS);
+			grace = setTimeout(() => finish({ ok: false, failure: "timeout", stderr: "" }), KILL_WAIT_MS);
 		};
 		// A configured timeout longer than one timer can hold is waited out in steps of the longest one, so any
 		// accepted `timeoutMinutes` is honored as written instead of firing after 1 ms. `finish` clears whichever
@@ -506,9 +547,27 @@ export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onS
 				: setTimeout(expire, remaining);
 		};
 		arm(timeoutMs);
-		child.on("error", () => finish(false));
-		child.on("close", (code) => finish(code === 0));
+		child.on("error", () => finish({ ok: false, failure: "spawn", stderr: "" }));
+		// The outcome follows the process, never the stderr pipe: a descendant can keep that pipe open past its parent's
+		// exit, so waiting for the stream to close would turn a finished command into a timeout. A nonzero exit gets a
+		// short bounded drain so the CLI's own last lines still arrive; `close` settles first whenever it can.
+		child.on("exit", (code) => {
+			if (timedOut) { finish({ ok: false, failure: "timeout", stderr: "" }); return; }
+			if (code === 0) { finish({ ok: true, stderr: "" }); return; }
+			drain = setTimeout(() => finish({ ok: false, failure: "exit", stderr }), STDERR_DRAIN_MS);
+			drain.unref?.();
+		});
+		child.on("close", (code) => {
+			if (timedOut) finish({ ok: false, failure: "timeout", stderr: "" });
+			else if (code === 0) finish({ ok: true, stderr: "" });
+			else finish({ ok: false, failure: "exit", stderr });
+		});
 	});
+}
+
+/** `runCodegraphOutcome` reduced to its success flag: every existing caller keeps a boolean result unchanged. */
+export function runCodegraph(args: string[], cwd: string, timeoutMs: number, onSpawn?: (pid: number, options?: { proxy?: boolean }) => void): Promise<boolean> {
+	return runCodegraphOutcome(args, cwd, timeoutMs, onSpawn).then((outcome) => outcome.ok);
 }
 
 export interface PrepareInput extends AutoIndexInput {
