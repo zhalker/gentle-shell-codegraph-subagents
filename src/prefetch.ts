@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { CODEGRAPH_MCP_TOOL } from "./agents.ts";
+import { CODEGRAPH_MCP_TOOL, isCodegraphExploreTool } from "./agents.ts";
 import type { DaemonExploreResult } from "./daemonclient.ts";
 
 export const PREFETCH_MAX_CHARS = 12_000;
@@ -17,7 +17,8 @@ const WRITING_TOOLS = ["bash", "edit", "write", "bash_background"];
 export function isExplorerChild(env: Record<string, string | undefined>): boolean {
 	if (env[CHILD_ENV] !== "1") return false;
 	const tools = (env[REQUESTED_TOOLS_ENV] ?? "").split(",").map((tool) => tool.trim());
-	return tools.includes(CODEGRAPH_MCP_TOOL) && !tools.some((tool) => WRITING_TOOLS.includes(tool));
+	return tools.some((tool) => tool === CODEGRAPH_MCP_TOOL || isCodegraphExploreTool(tool))
+		&& !tools.some((tool) => WRITING_TOOLS.includes(tool));
 }
 
 /**

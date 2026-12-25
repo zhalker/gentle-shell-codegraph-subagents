@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { CODEGRAPH_MCP_TOOL } from "./agents.ts";
+import { CODEGRAPH_MCP_TOOL, isCodegraphExploreTool } from "./agents.ts";
 import type { PerCaseOutcome } from "./prefetch.ts";
 import { SKILL_REMINDER_TYPE } from "./skill-reminder.ts";
 
@@ -26,7 +26,10 @@ export function findIndexRoot(cwd: string, exists: (path: string) => boolean = e
 export function codegraphTools(selectedTools: readonly string[]): string[] {
 	const tools: string[] = [];
 	if (selectedTools.includes("codegraph")) tools.push("codegraph");
-	if (selectedTools.some((tool) => tool === CODEGRAPH_MCP_TOOL || tool === "mcp__codegraph__*")) tools.push(CODEGRAPH_MCP_TOOL);
+	// Any name a Pi MCP stack gives explore counts: Pi's own `mcp__codegraph__codegraph_explore`, the
+	// adapter's `codegraph_explore` (or its `mcp`-prefixed form), and the MCP wildcard.
+	const explore = selectedTools.find((tool) => isCodegraphExploreTool(tool) || tool === "mcp__codegraph__*");
+	if (explore !== undefined) tools.push(explore === "mcp__codegraph__*" ? CODEGRAPH_MCP_TOOL : explore);
 	return tools;
 }
 
@@ -42,7 +45,9 @@ export function noticeTools(selectedTools: readonly string[], requestedToolsEnv:
 function toolLine(tools: string[]): string {
 	const parts: string[] = [];
 	if (tools.includes("codegraph")) parts.push('the `codegraph` tool (operation "explore" with symbol names or a question returns verbatim source plus call paths; "query" searches symbols)');
-	if (tools.includes(CODEGRAPH_MCP_TOOL)) parts.push(`\`${CODEGRAPH_MCP_TOOL}\` (verbatim source plus call paths in one call)`);
+	for (const tool of tools) {
+		if (tool !== "codegraph" && isCodegraphExploreTool(tool)) parts.push(`\`${tool}\` (verbatim source plus call paths in one call)`);
+	}
 	return parts.join(", or ");
 }
 
