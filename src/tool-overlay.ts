@@ -90,8 +90,8 @@ export interface OverlayResult {
 	errors: string[];
 }
 
-function overlayEntry(): { add: string[]; remove: string[] } {
-	return { add: [TOOL_TO_ADD], remove: [] };
+function overlayEntry(tool: string): { add: string[]; remove: string[] } {
+	return { add: [tool], remove: [] };
 }
 
 /**
@@ -99,12 +99,13 @@ function overlayEntry(): { add: string[]; remove: string[] } {
  * Idempotent: an unchanged file is not rewritten (an honest `changed` list, so sessions can report truthfully).
  * Never throws: failures land in `errors`.
  */
-export function applyToolOverlays(input: { configHome: string }): OverlayResult {
+export function applyToolOverlays(input: { configHome: string; tool?: string }): OverlayResult {
 	const result: OverlayResult = { changed: [], errors: [] };
 	const dir = join(input.configHome, OVERLAY_DROPPIN_DIR);
 	const file = join(dir, CODEGRAPH_DROPPIN);
+	const tool = input.tool ?? TOOL_TO_ADD;
 	const entries: Record<string, { add: string[]; remove: string[] }> = {};
-	for (const agent of OVERLAY_AGENTS) entries[agent] = overlayEntry();
+	for (const agent of OVERLAY_AGENTS) entries[agent] = overlayEntry(tool);
 	const text = JSON.stringify(entries, null, 2) + "\n";
 	const temp = `${file}.${process.pid}.tmp`;
 	try {

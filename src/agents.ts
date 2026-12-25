@@ -1,4 +1,16 @@
+/** The explore tool's original MCP name, which every naming mode of both stacks includes. */
+export const EXPLORE = "codegraph_explore";
+
+/** The name Pi's own MCP gives CodeGraph's explore tool. */
 export const CODEGRAPH_MCP_TOOL = "mcp__codegraph__codegraph_explore";
+
+/** The name pi-mcp-adapter registers for it under its default `server` toolPrefix. */
+export const CODEGRAPH_ADAPTER_TOOL = EXPLORE;
+
+/** True for any name a Pi MCP stack or an extension uses for CodeGraph's explore tool. */
+export function isCodegraphExploreTool(name: string): boolean {
+	return name === EXPLORE || name === CODEGRAPH_MCP_TOOL || name === `mcp__codegraph_${EXPLORE}`;
+}
 
 export const AGENTS_WITH_MCP_TOOL = new Set([
 	"gentle-ai-explore",
@@ -85,13 +97,37 @@ function renderTools(parsed: ParsedTools, next: string[], eol: string): string {
 	return [...parsed.lines.slice(0, parsed.at), ...replacement, ...parsed.lines.slice(parsed.at + parsed.consumed)].join(eol);
 }
 
-function editTools(front: string, eol: string): string {
+// The explore tool names of the other MCP stack: with the adapter installed Pi's own
+// `mcp__codegraph__codegraph_explore` does not exist, and the reverse is true without it.
+function otherStackNames(tool: string): Set<string> {
+	return new Set([EXPLORE, CODEGRAPH_MCP_TOOL, `mcp__codegraph_${EXPLORE}`].filter((name) => name !== tool));
+}
+
+// Puts `tool` where the other stack's name was, so the edit is one line changed and its position stays;
+// extra copies of the other stack's name are dropped, and a missing tool is appended.
+function placeTool(items: string[], tool: string): string[] {
+	const others = otherStackNames(tool);
+	let placed = false;
+	const next: string[] = [];
+	for (const item of items) {
+		if (!others.has(unquote(item))) {
+			next.push(item);
+		} else if (!placed) {
+			next.push(tool);
+			placed = true;
+		}
+	}
+	if (!placed && !next.some((item) => unquote(item) === tool)) next.push(tool);
+	return next;
+}
+
+function editTools(front: string, eol: string, tool: string): string {
 	const parsed = parseTools(front);
 	if (!parsed) return front;
-	const { style, items } = parsed;
+	const { items } = parsed;
 	if (items.length === 0) return front;
-	let next = items.filter((item) => unquote(item) !== "mcp" && !isBrokenEntry(item));
-	if (AGENTS_WITH_MCP_TOOL.has(parsed.name) && !next.some((item) => unquote(item) === CODEGRAPH_MCP_TOOL)) next.push(CODEGRAPH_MCP_TOOL);
+	const filtered = items.filter((item) => unquote(item) !== "mcp" && !isBrokenEntry(item));
+	let next = AGENTS_WITH_MCP_TOOL.has(parsed.name) ? placeTool(filtered, tool) : filtered;
 	// An empty list would hand the agent Pi's default tools; keep what was there instead.
 	if (next.length === 0 || next.join("\n") === items.join("\n")) return front;
 	return renderTools(parsed, next, eol);
@@ -102,13 +138,14 @@ function editTools(front: string, eol: string): string {
  * Nothing else changes: dead proxy entries and broken `"*": false` entries stay, because this file may be
  * one gentle-pi still manages and the owner asked for the minimal edit that makes the tool available.
  */
-function addMissingMcpTool(front: string, eol: string): string {
+function addMissingMcpTool(front: string, eol: string, tool: string): string {
 	const parsed = parseTools(front);
 	if (!parsed) return front;
 	if (!AGENTS_WITH_MCP_TOOL.has(parsed.name)) return front;
 	if (parsed.items.length === 0) return front;
-	if (parsed.items.some((item) => unquote(item) === CODEGRAPH_MCP_TOOL)) return front;
-	return renderTools(parsed, [...parsed.items, CODEGRAPH_MCP_TOOL], eol);
+	const next = placeTool(parsed.items, tool);
+	if (next.join("\n") === parsed.items.join("\n")) return front;
+	return renderTools(parsed, next, eol);
 }
 
 /**
@@ -120,14 +157,14 @@ function addMissingMcpTool(front: string, eol: string): string {
  * version for gentle-pi's installer (any local edit does), because the alternative is subagents without
  * CodeGraph at all; the first-rewrite backup keeps the pre-edit bytes.
  */
-export function normalizeAgent(text: string): string {
+export function normalizeAgent(text: string, tool: string = CODEGRAPH_MCP_TOOL): string {
 	const match = FRONTMATTER.exec(text);
 	if (!match) return text;
 	const [, open, front, close, body] = match;
 	const eol = text.includes("\r\n") ? "\r\n" : "\n";
 	if (!HAS_GENTLE_AI_BLOCK.test(text)) {
-		const next = addMissingMcpTool(front, eol);
+		const next = addMissingMcpTool(front, eol, tool);
 		return next === front ? text : open + next + close + body;
 	}
-	return open + editTools(front, eol) + close + removeBlocks(body, eol);
+	return open + editTools(front, eol, tool) + close + removeBlocks(body, eol);
 }
