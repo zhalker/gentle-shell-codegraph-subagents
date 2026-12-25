@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeAgent } from "./agents.ts";
-import { codegraphMcpTool, inspectEffectiveMcpExposure, isCodegraphServerMissing, mcpConfigName, mcpMode, normalizeMcpConfig, type McpMode } from "./mcp.ts";
+import { codegraphMcpTool, inspectEffectiveMcpExposure, isCodegraphServerMissing, mcpConfigName, normalizeMcpConfig, type McpMode } from "./mcp.ts";
 
 export interface ApplyResult {
 	/** Files that were rewritten. */
@@ -13,7 +13,7 @@ export interface ApplyResult {
 const BACKUP_SUFFIX = ".pre-codegraph-subagents.bak";
 
 /** Reads the effective file settings only; untrusted project configuration is not loaded by Pi. */
-export function readExposureWarning(agentDir: string, cwd: string, projectTrusted: boolean, mode: McpMode = mcpMode()): string | undefined {
+export function readExposureWarning(agentDir: string, cwd: string, projectTrusted: boolean, mode: McpMode = "builtin"): string | undefined {
 	const read = (path: string): string | undefined => {
 		try { return readFileSync(path, "utf8"); } catch { return undefined; }
 	};
@@ -24,7 +24,7 @@ export function readExposureWarning(agentDir: string, cwd: string, projectTruste
 }
 
 /** Reports absent file configuration without creating it; registered servers also count. */
-export function readMissingServerWarning(agentDir: string, cwd: string, projectTrusted: boolean, registered = false, mode: McpMode = mcpMode()): boolean {
+export function readMissingServerWarning(agentDir: string, cwd: string, projectTrusted: boolean, registered = false, mode: McpMode = "builtin"): boolean {
 	const read = (path: string): string | undefined => {
 		try { return readFileSync(path, "utf8"); } catch (error) {
 			return codeOf(error) === "ENOENT" ? undefined : "invalid";
@@ -41,7 +41,7 @@ function readSettings(agentDir: string, mode: McpMode): string | undefined {
 }
 
 /** The direct CodeGraph explore tool name for the active stack, read from its own configuration files. */
-export function readCodegraphTool(agentDir: string, cwd: string, projectTrusted: boolean, mode: McpMode = mcpMode()): string {
+export function readCodegraphTool(agentDir: string, cwd: string, projectTrusted: boolean, mode: McpMode = "builtin"): string {
 	const read = (path: string): string | undefined => {
 		try { return readFileSync(path, "utf8"); } catch { return undefined; }
 	};
@@ -115,7 +115,7 @@ function rewrite(file: string, normalize: (text: string) => string, result: Appl
 export interface ApplyOptions {
 	/** false skips the agent .md files (the overlay path owns the tool list then); the MCP file is still normalized. */
 	agentFiles?: boolean;
-	/** Which MCP stack to read and normalize; defaults to the CODEGRAPH_SUBAGENTS_MCP_ADAPTER switch. */
+	/** Which MCP stack to read and normalize; the extension passes the CODEGRAPH_SUBAGENTS_MCP_ADAPTER value. */
 	mcpMode?: McpMode;
 	/** The CodeGraph MCP tool name the active stack exposes; defaults to Pi's own name. */
 	tool?: string;
@@ -127,7 +127,7 @@ export interface ApplyOptions {
  */
 export function applyCodegraphSubagents(agentDir: string, options: ApplyOptions = {}): ApplyResult {
 	const result: ApplyResult = { changed: [], errors: [] };
-	const mode = options.mcpMode ?? mcpMode();
+	const mode = options.mcpMode ?? "builtin";
 	// The default name follows the mode and the adapter configuration, so a caller that only selects the
 	// mode still names a tool that exists.
 	const tool = options.tool ?? codegraphMcpTool(mode, readSettings(agentDir, mode));

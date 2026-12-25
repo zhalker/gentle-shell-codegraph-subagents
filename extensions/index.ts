@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { applyCodegraphSubagents, readCodegraphTool, readExposureWarning, readMissingServerWarning } from "../src/apply.ts";
+import { mcpMode } from "../src/mcp.ts";
 import { CHILD_ENV, codegraphEngineVersion, codegraphIndexStale, prepareProject, readIndexVersionMarker, runCodegraph, runCodegraphOutcome, writeIndexVersionMarker, type SessionStartReason } from "../src/autoindex.ts";
 import { failureWarning } from "../src/cli-failure.ts";
 import { compactionSync, realSyncLock } from "../src/compaction-sync.ts";
@@ -153,7 +154,8 @@ export function applyCodegraphWiring(ctx: ExtensionContext): { changed: string[]
 	const overlay = shouldUseOverlay(findGentlePiVersion(agentDir));
 	// The tool name the active MCP stack exposes: Pi's own `mcp__codegraph__codegraph_explore`, or the
 	// adapter's direct tool name from its own configuration (`codegraph_explore` by default).
-	const tool = readCodegraphTool(agentDir, ctx.cwd, ctx.isProjectTrusted());
+	const mode = mcpMode();
+	const tool = readCodegraphTool(agentDir, ctx.cwd, ctx.isProjectTrusted(), mode);
 	let wiring: { changed: string[]; errors: string[] };
 	if (overlay) {
 		// Gentle-pi resolves its own config home from the bundled prefix first; our approximation passes
@@ -161,10 +163,10 @@ export function applyCodegraphWiring(ctx: ExtensionContext): { changed: string[]
 		const configHome = resolveConfigHome({ home: homedir(), env: process.env, prefix: process.env.GENTLE_SHELL_PREFIX });
 		const result = applyToolOverlays({ configHome, tool });
 		// In overlay mode the agent files stay untouched, so gentle-pi's installer keeps owning them.
-		const apply = applyCodegraphSubagents(agentDir, { agentFiles: false, tool });
+		const apply = applyCodegraphSubagents(agentDir, { agentFiles: false, tool, mcpMode: mode });
 		wiring = { changed: result.changed, errors: [...result.errors, ...apply.errors] };
 	} else {
-		const apply = applyCodegraphSubagents(agentDir, { tool });
+		const apply = applyCodegraphSubagents(agentDir, { tool, mcpMode: mode });
 		wiring = { changed: apply.changed, errors: apply.errors };
 	}
 	return wiring;
@@ -263,10 +265,11 @@ export default function (pi: ExtensionAPI) {
 			notifyRepair(ctx, loadRepair);
 			if (errors.length > 0) ctx.ui.notify(`gentle-shell-codegraph-subagents: ${errors.length} item(s) skipped: ${errors[0]}`, "warning");
 			const registered = pi.getMcpServers?.().some((server) => server.name === "codegraph") ?? false;
-			if (process.env.GENTLE_PI_AGENTS_CHILD !== "1" && readMissingServerWarning(getAgentDir(), ctx.cwd, ctx.isProjectTrusted(), registered)) {
+			const mode = mcpMode();
+			if (process.env.GENTLE_PI_AGENTS_CHILD !== "1" && readMissingServerWarning(getAgentDir(), ctx.cwd, ctx.isProjectTrusted(), registered, mode)) {
 				ctx.ui.notify("gentle-shell-codegraph-subagents: CodeGraph MCP server was not found in the current configuration. Subagents may not have direct access; configure the server to enable it.", "warning");
 			}
-			const exposure = readExposureWarning(getAgentDir(), ctx.cwd, ctx.isProjectTrusted());
+			const exposure = readExposureWarning(getAgentDir(), ctx.cwd, ctx.isProjectTrusted(), mode);
 			if (exposure === "hidden-with-direct") ctx.ui.notify("gentle-shell-codegraph-subagents: CodeGraph server is hidden, but its direct explore exception is configured to expose that tool. Your settings were preserved.", "warning");
 			else if (exposure) ctx.ui.notify(`gentle-shell-codegraph-subagents: CodeGraph explore is configured as ${exposure}; direct subagent access may be unavailable. Your setting was preserved.`, "warning");
 		} catch {
